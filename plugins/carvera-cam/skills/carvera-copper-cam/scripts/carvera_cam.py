@@ -6260,7 +6260,27 @@ class _Side:
                     start = (self.at('top', below) if below is not None else
                              self.top_at(0) if self.depth_of(w['z']) < 1e-6 else
                              self.at('top', w['face']))
-                    if which == 'rough' and (e is None or e['pocket']):
+                    stages = getattr(self, 'window_stages', [])
+                    if which == 'rough' and (e is None or e['pocket']) and stages and \
+                            below is None and self.depth_of(w['z']) < 1e-6:
+                        # deeper than the drill reaches: pocket down to each stage's
+                        # depth, then drill on from that floor (later_drills drilled
+                        # the first stage)
+                        for kind, s, d in stages:
+                            if kind == 'drill':
+                                ops['main'].append(self.window_drill(s, d))
+                                continue
+                            params = dict(POCKET, doMultipleDepths=multi)
+                            params.update(start if s < 1e-6 else self.top_at(s))
+                            params.update(self.through_part('bottom')
+                                          if d >= self.thickness + 0.5 - 1e-6
+                                          else _bottom_below_part_top(d, m))
+                            ops['main'].append(b.op(
+                                setup, 'pocket2d', tk, 'Window %g to %g mm%s'
+                                % (round(s, 2), round(d, 2), suffix), params, _both(
+                                    _sel_chains([w['loop']], 'pockets'),
+                                    _sel_faces('predrillPositions', [e['point']] if e else []))))
+                    elif which == 'rough' and (e is None or e['pocket']):
                         # a pocket from the through hole at the window's centre; the
                         # finishing pass, with the middle cleared, a contour
                         params = dict(POCKET, doMultipleDepths=multi)
@@ -6723,12 +6743,21 @@ class _Side:
         out += self.entry_drills(self.pocket_bands[0])
         # window entries, through the part, where the window contours enter
         pts = [e['point'] for e in (self.window_entry(w) for w in self.windows) if e is not None]
+        # a window deeper than the drill reaches is drilled and pocketed in
+        # stages, as the outline's entry is (_stage_plan): the first stage here,
+        # the rest with the window's rough pocket (window_stages)
+        self.window_stages = []
         if pts or (lay is None and self.windows):
-            params = dict(DRILL, holeMode="'selection-points'", breakThroughDepth='0mm',
-                          drillTipThroughBottom='true', **self.top_at(0))
-            params.update(self.through_part('bottom'))
-            out.append(b.op(setup, 'drill', self.drill_for(thickness + 0.5), 'Window entry holes',
-                            params, self.points(pts)))
+            seq, _ = _stage_plan(0, thickness + 0.5, thickness + 0.5, self.reach)
+            if len(seq) > 2:
+                self.window_stages = seq[1:]
+                out.append(self.window_drill(*seq[0][1:]))
+            else:
+                params = dict(DRILL, holeMode="'selection-points'", breakThroughDepth='0mm',
+                              drillTipThroughBottom='true', **self.top_at(0))
+                params.update(self.through_part('bottom'))
+                out.append(b.op(setup, 'drill', self.drill_for(thickness + 0.5),
+                                'Window entry holes', params, self.points(pts)))
         # pre-drill every bore: T1 for those the 3.175 end mill bores, and for those
         # a small end mill bores, the widest drill that fits the hole, so that no
         # end mill enters solid copper (rule TH4)
@@ -6775,6 +6804,18 @@ class _Side:
 
     def window_entry(self, w):
         return self.lay['window_entries'][self.a['windows'].index(w)] if self.lay else None
+
+    def window_drill(self, s, e):
+        """A stage of the window entry holes, from `s` to `e` mm below the part's
+        face; the last stage goes through the part."""
+        pts = [x['point'] for x in (self.window_entry(w) for w in self.windows) if x is not None]
+        params = dict(DRILL, holeMode="'selection-points'", breakThroughDepth='0mm',
+                      drillTipThroughBottom='true', **self.top_at(s))
+        params.update(self.through_part('bottom') if e >= self.thickness + 0.5 - 1e-6
+                      else _bottom_below_part_top(e, self.m))
+        return self.b.op(self.setup, 'drill', DRILL_3175,
+                         'Window entry holes %g to %g mm' % (round(s, 2), round(e, 2)),
+                         params, self.points(pts))
 
     def face_op(self, which, multi, suffix, leave):
         params = dict(POCKET, doMultipleDepths=multi, bottomHeight_mode="'from contour'",
