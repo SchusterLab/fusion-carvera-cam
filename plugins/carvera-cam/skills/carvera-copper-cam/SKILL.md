@@ -108,7 +108,7 @@ Before building, confirm with the user, briefly and in one message:
 - **A Part design becomes a Hybrid one.** `build` adds components, which a Part design cannot hold, so it switches the design to Hybrid, which keeps its modelling, and warns. Saving the document keeps the change.
 - **What `build` adds to the design**: a `carvera-cam` sketch (entry points, corner chains and tab spans), section sketches for shelves, planar patches for the facing (`carvera-cam faces`), the tabs as bodies (`carvera-cam tabs`), and a model of the lab's Saunders fixture and vise per setup, so that the simulation checks the tool against them. It redraws them on every build, and hides all but the part.
 - **The machine and post** come from the Carvera Community's repository on GitHub. The first build after each new upstream machine uploads its 3D model, with the lab's bed recess, to a Fusion project named `carvera-cam` in the user's hub; say so the first time.
-- **Which face is the top.** If `top` is not `+Z`, say which of the design's faces is machined first. `build` then machines a copy of the body, turned in place, in a `carvera-cam part` component, and hides the design's body. Pass `top` (`+Z`, `-Z`, `+X`, `-X`, `+Y` or `-Y`) to choose the face yourself, as for a part modelled lying on its side; give `stock` in the design's axes all the same. `build` likewise turns the copy a quarter about Z when stock fits the part along its X only, and reports `quarter_turned`.
+- **Which face is the top.** If `top` is not `+Z`, say which of the design's faces is machined first. `build` then turns the design's body in place with a Move feature, `carvera-cam turn`, which the next build deletes, turning the body back; saving the document keeps it turned. A body inside a component, or in a design without a timeline, is copied instead, turned, into a `carvera-cam part` component, with the design's body hidden; that copy is not deburred (see "API facts the skill relies on"). Pass `top` (`+Z`, `-Z`, `+X`, `-X`, `+Y` or `-Y`) to choose the face yourself, as for a part modelled lying on its side; give `stock` in the design's axes all the same. `build` likewise turns the body a quarter about Z when stock fits the part along its X only, and reports `quarter_turned`.
 - **Dimples.** A closed pocket's entry hole, and the pre-drill of a blind hole the end mill bores, leave a cone-shaped dimple in the floor, 1.59 mm across and 0.37 mm deep; a blind drilled hole leaves the drill's point below its bottom unless the design models it. `build` lists each. Say so, and go on unless the user objects.
 - **Anything skipped or doubtful**, such as sharp inside corners, holes no tool fits, or more than six tools (the Carvera's automatic tool changer holds six; the seventh and later need a manual change).
 
@@ -153,7 +153,7 @@ c.viewExtents = 1.2 * max(bb.maxPoint.x - bb.minPoint.x, bb.maxPoint.y - bb.minP
 vp.camera = c
 ```
 
-When `build` turned the part over, the body is the one in the `carvera-cam part` component.
+When `build` turned the part over, the body is the design's own, turned by `carvera-cam turn` (or, for a body inside a component, the copy in the `carvera-cam part` component).
 To show an operation's toolpath in the screenshot, select it: `app.userInterface.activeSelections.add(op)`.
 
 ### 6. Generate the toolpaths
@@ -330,6 +330,9 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
 - An operation's feed height defaults to 5 mm above its top height (`feedHeight_offset`), and the tool feeds down from there at the plunge rate. `build` sets 1 mm. Fusion raises the feed height to the ramp clearance height (`rampClearanceHeight`, 2.5 mm by default) plus the vertical lead-in radius, so `build` sets the ramp clearance to 0.5 mm.
 - A script cannot read a pattern feature's `inputEntities`: it fails with "Didn't roll editing feature back". The skill matches patterned faces by radius instead.
 - `HoleFeature` has no `isTapped`; use `holeTapType`.
+- Fusion's 2D chamfer fails with "Could not generate the toolpath because of an unexpected error" on every face when the setup's model is a copy of the part's body, made by a base feature or by Copy/Paste, in the root component or in one of its own; with the design's own body as the model, turned by a Move feature, it works (Fusion 2706.1.17). So `build` turns the design's body rather than a copy.
+- A Move feature keeps the moved body's face `tempId`s.
+- An empty 2D chamfer toolpath ("Empty toolpath") means Fusion found no edge to follow, as on a sliver of floor where a hole cuts a pocket's corner; `generate` suppresses such a deburr and lists it under `adjusted`.
 
 ## Limits
 

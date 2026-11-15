@@ -1141,12 +1141,29 @@ def _machined_body(args, design, make, quarter=False):
     args['top'] names that face. Without it, the face with more features is
     machined first: when the design's bottom face has more (see _feature_counts),
     the part is turned over. With quarter, it is also
-    given a quarter turn about Z (see _quarter_matrix). With make, the moved copy
-    is added to the design in PART_COMPONENT and the design's body hidden behind it
-    (the next build shows it again); otherwise the copy is a temporary body, for
-    analyze. The counts are those of the turned part's top and bottom faces.
+    given a quarter turn about Z (see _quarter_matrix). With make, a body in the
+    root component of a parametric design is turned in place by a Move feature
+    named TURN_FEATURE, which the next build deletes (_delete_previous), turning
+    it back. Fusion's 2D chamfer fails with "an unexpected error" on every face
+    when the setup's model is any copy of the body, made by a base feature or by
+    Copy/Paste, so the setups must machine the design's own body. Any other body
+    has the moved copy added to the design in PART_COMPONENT and the design's
+    body hidden behind it (the next build shows it again), and is not deburred.
+    Without make, the copy is a temporary body, for analyze. The counts are
+    those of the turned part's top and bottom faces.
     """
     body = _find_body(args)
+    turn = design.attributes.itemByName(*TURN_ATTR)
+    if not make and turn is not None and \
+            any(f.name == TURN_FEATURE for f in design.rootComponent.features.moveFeatures):
+        # an earlier build turned the design's body in place: analyze the body as
+        # designed, a temporary copy turned back
+        back = adsk.core.Matrix3D.create()
+        back.setWithArray(json.loads(turn.value))
+        back.invert()
+        tb = adsk.fusion.TemporaryBRepManager.get()
+        body = tb.copy(body)
+        tb.transform(body, back)
     top = _top_arg(args)
     if top is None:
         a = analyze_body(body, design)
@@ -1168,8 +1185,24 @@ def _machined_body(args, design, make, quarter=False):
     temp = tb.copy(body)
     tb.transform(temp, m)
     threads = _thread_faces(design)
+    root = design.rootComponent
+    if make and body.assemblyContext is None and \
+            design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
+        col = adsk.core.ObjectCollection.create()
+        col.add(body)
+        mi = root.features.moveFeatures.createInput2(col)
+        mi.defineAsFreeMove(m)
+        mv = root.features.moveFeatures.add(mi)
+        mv.name = TURN_FEATURE
+        # the turn, for analyze to undo while the body stays turned
+        design.attributes.add(TURN_ATTR[0], TURN_ATTR[1], json.dumps(list(m.asArray())))
+        turned = mv.bodies.item(0)
+        # a move keeps every face's tempId, so the thread map still applies
+        ta = analyze_body(turned, design, {k: v for k, v in threads.items()
+                                           if any(f.tempId == k for f in turned.faces)})
+        return turned, ta, top, _feature_counts(ta)
     if make:
-        occ = design.rootComponent.occurrences.addNewComponent(adsk.core.Matrix3D.create())
+        occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
         comp = occ.component
         comp.name = PART_COMPONENT
         if design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
@@ -4290,6 +4323,8 @@ VISE_PREFIX = LAYOUT_SKETCH + ' vise '
 TABS_COMPONENT = LAYOUT_SKETCH + ' tabs'
 FACES_COMPONENT = LAYOUT_SKETCH + ' faces'
 PART_COMPONENT = LAYOUT_SKETCH + ' part'  # the part's turned copy: turned over, a quarter turned, or both
+TURN_FEATURE = LAYOUT_SKETCH + ' turn'  # the Move feature that turns the design's own body instead
+TURN_ATTR = ('carvera-cam', 'turn')  # on the design: that feature's matrix, as JSON
 HIDDEN_ATTR = ('carvera-cam', 'hidden')  # on the design's body while the turned copy stands in
 TOOL_R = ENDMILL_D / 2 / 10  # cm
 ENTRY_R = TOOL_R + 5 * POCKET_TOL / 10  # cm, the room a pocket's entry hole needs
@@ -6958,6 +6993,11 @@ def _delete_previous(cam, design):
     for occ in [o for o in root.occurrences if o.component.name.startswith(VISE_PREFIX)
                 or o.component.name in (TABS_COMPONENT, FACES_COMPONENT, PART_COMPONENT)]:
         occ.deleteMe()
+    for mv in [f for f in root.features.moveFeatures if f.name == TURN_FEATURE]:
+        mv.deleteMe()  # turns the design's body back
+    turn = design.attributes.itemByName(*TURN_ATTR)
+    if turn is not None:
+        turn.deleteMe()
     # what a build in the old recipe mode saved on the design
     attr = design.attributes.itemByName('carvera-cam', 'layout')
     if attr is not None:
@@ -7436,21 +7476,25 @@ def build(args):
                       "and the part's ends are cut free first, through the stock")
     elif not outline:
         log.insert(0, "the stock is the part's size: no outline cut and no tabs")
+    where = ('turned in place by the Move feature "%s", which the next build deletes, '
+             'turning it back' % TURN_FEATURE
+             if any(f.name == TURN_FEATURE for f in design.rootComponent.features.moveFeatures)
+             else 'hidden behind the turned copy in "%s", whose edges are not deburred'
+             % PART_COMPONENT)
     if quarter:
         log.insert(0, "the part is turned a quarter about Z, so that the vise grips the sides "
                       "the stock fits: the design's X runs across the jaws; the design's body "
-                      'is hidden behind the turned copy in "%s"' % PART_COMPONENT)
+                      'is %s' % where)
     if flipped:
         log.insert(0, 'the part is turned over: the design\'s bottom face (%d features) is '
                       'machined first, as the top, and its top face (%d features) last; the '
-                      'design\'s body is hidden behind the turned copy in "%s"'
-                      % (counts['top'], counts['bottom'], PART_COMPONENT))
+                      'design\'s body is %s' % (counts['top'], counts['bottom'], where))
     elif top_face != '+Z':
         log.insert(0, 'the part is turned so that the design\'s %s face is machined first, '
                       'as the top (%d features), and its %s face last (%d features); the '
-                      'design\'s body is hidden behind the turned copy in "%s"'
+                      'design\'s body is %s'
                       % (top_face, counts['top'], {'+': '-', '-': '+'}[top_face[0]] + top_face[1],
-                         counts['bottom'], PART_COMPONENT))
+                         counts['bottom'], where))
     print(json.dumps({
         'top': top_face,
         'turned_over': flipped,
@@ -7659,7 +7703,8 @@ def generate(args=None):
     for s in cam.setups:
         if s.name.endswith(SETUP_TAG):
             for o in s.allOperations:
-                if not (o.hasToolpath and o.isToolpathValid) and ops.count < args.get('limit', 10**6):
+                if not o.isSuppressed and not (o.hasToolpath and o.isToolpathValid) and \
+                        ops.count < args.get('limit', 10**6):
                     ops.add(o)
     if ops.count:
         fut = cam.generateToolpath(ops)
@@ -7669,12 +7714,15 @@ def generate(args=None):
             return
     _fit_thread_passes(cam, adjusted)
     _fit_predrill(cam, adjusted)
+    _drop_empty_deburrs(cam, adjusted)
     report = []
     pending = []
     for s in cam.setups:
         if not s.name.endswith(SETUP_TAG):
             continue
         for o in s.allOperations:
+            if o.isSuppressed:
+                continue
             if not (o.hasToolpath or o.hasError or o.hasWarning):
                 pending.append(o.name)
                 continue
@@ -7699,6 +7747,27 @@ def generate(args=None):
                       'not_posted': ('operations without a valid toolpath: ' + ', '.join(invalid))
                       if invalid else None,
                       'operations': report}, indent=1))
+
+
+def _drop_empty_deburrs(cam, adjusted):
+    """Suppress each deburr Fusion found nothing to cut for, and list it under
+    `adjusted`. A deburr selects whole pocket floors, and on a floor no tool
+    reaches, such as a sliver left where a hole cuts a pocket's corner, Fusion's
+    2D chamfer finds no edge it can follow and makes an empty toolpath; the floor
+    has no burr to take off, and the empty operation would stop every program
+    from being posted."""
+    for s in cam.setups:
+        if not s.name.endswith(SETUP_TAG):
+            continue
+        for o in s.allOperations:
+            if o.isSuppressed or o.strategy != 'chamfer2d' or not o.name.startswith('Deburr'):
+                continue
+            if o.hasToolpath and o.isToolpathValid:
+                continue
+            if 'Empty toolpath' in (o.warning or ''):
+                o.isSuppressed = True
+                adjusted.append('%s / %s: suppressed, since Fusion found no edge to deburr'
+                                % (s.name, o.name))
 
 
 def _post_programs(cam, folder=None):

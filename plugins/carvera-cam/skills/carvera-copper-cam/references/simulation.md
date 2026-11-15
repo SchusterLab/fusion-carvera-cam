@@ -43,7 +43,7 @@ For each setup, and then for all of them together (`{'setup': 'all'}`):
    Exiting takes effect after the call returns, so start the next setup's simulation in a separate call; if Fusion refuses that call because a command dialog is open, make it again.
 
 Then write the part's body to an STL (read-only): `runpy.run_path(SCRIPTS + r'\sim_check.py')['export_part']({'path': r'<scratch>\part.stl'})`.
-It picks the machined body, the copy in `carvera-cam part` when `build` turned the part over; pass `body` for a design with several visible bodies.
+It picks the machined body: the design's own body, which `build` turns in place, or the copy in `carvera-cam part` when `build` copied a body inside a component; pass `body` for a design with several visible bodies.
 It meshes the faces to within 0.005 mm (`deviation`), not by Fusion's preset refinements, which coarsen with the body's size and put false rings of overcut round the holes of a long part.
 Compare, outside Fusion or inside it:
 
