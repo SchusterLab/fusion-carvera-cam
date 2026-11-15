@@ -79,6 +79,28 @@ SMALL_ENDMILLS = [
 ]
 # matched by prefix: Fusion reads the inch mark (″) in this name differently
 CHAMFER = 'Chamfering Bit - 1/8'
+# Sloped faces other than the chamfers: roughed by a 3D adaptive clearing with
+# the 3.175 mm end mill, leaving SLOPE_ALLOWANCE (mm), then finished by parallel
+# passes of a ball end mill, build's `ball` (mm), stepping over as shown, which
+# leaves scallops about 3 um (3.175 mm) and 5 um (6 mm) high. The 6 mm one is
+# sold as Makera's "Two Flute Ball Nose Bit for Metal - 6mm".
+BALL_ENDMILLS = {'3.175': ('Makera Metal - 3.175*10mm', 0.2),
+                 '6': ('Makera Ball Endmill Metal - 6*18mm', 0.35)}
+SLOPE_ALLOWANCE = 0.2
+SLOPE_ROUGH = {'boundaryMode': "'selection'", 'boundaryContainment': "'outside'",
+               'boundaryOffset': '0mm', 'useStockToLeave': 'true', 'simpleStockToLeave': 'true',
+               'stockToLeave': '%gmm' % SLOPE_ALLOWANCE, 'optimalLoad': '0.5mm',
+               'maximumStepdown': '1mm'}
+# The ball's centre may leave the slopes' silhouette only so far that the ball
+# stays inside the outline cut's slot, one 3.175 mm end mill wide, where a slope
+# runs out to the outline (_slope_ops sets boundaryOffset). Containment
+# 'outside', which lets it go out by its radius, took the 6 mm ball past the
+# slot and 2.95 mm into a tab on the portaPLUTO midplate (TB1), and 'center'
+# with no offset made no passes at all there ("No passes to link").
+SLOPE_FINISH = {'boundaryMode': "'selection'", 'boundaryContainment': "'center'"}
+# how far Fusion's parallel passes still run past their boundary (mm): 0.81 mm
+# on the midplate, at boundary offsets of -1, -0.5 and 0 mm
+SLOPE_OVERRUN = 1.0
 # Tapped holes: the lab's pre-drilling and thread-milling recipe, per thread
 # size, lives in references/threads.toml, which is read on every run.
 THREADS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -1015,7 +1037,8 @@ def _slopes(body):
             continue
         c = f.pointOnFace
         others.append({'at': [mm(c.x), mm(c.y), mm(c.z)], 'area_mm2': round(f.area * 100, 2),
-                       'slope_deg': round(slope, 1), 'width_mm': width})
+                       'slope_deg': round(slope, 1), 'width_mm': width,
+                       'face': f, 'side': side})
     return chamfers, others
 
 
@@ -1254,7 +1277,7 @@ def analyze(args=None):
         'side_holes': a['side_holes'],
         'partial_windows': a['partial_windows'],
         'chamfers': [{k: v for k, v in _strip(c).items() if k != 'edges'} for c in a['chamfers']],
-        'sloped_faces': a['sloped_faces'],
+        'sloped_faces': [_strip(s) for s in a['sloped_faces']],
         'tab_z': _tab_height(a, min(1.0, 0.4 * a['size'][2]), min(0.5, 0.2 * a['size'][2]),
                              tab_points=_tab_points(a, 0.5))[0],
         # with one side: the tab band on the part's bottom (see _strategy)
@@ -3637,6 +3660,20 @@ def _sel_faces(param, faces):
                                      (round(mm(g.x), 2), round(mm(g.y), 2), round(mm(g.z), 2))))
             if ok:
                 v.value = ok
+    return f
+
+
+def _sel_boundary(faces):
+    """A 3D operation's machining boundary: the outer loops of `faces`. Not a
+    silhouette selection of the faces: Fusion took that for the silhouette of
+    the whole part, and the ball ran over all of the portaPLUTO midplate."""
+    def f(params):
+        v = params.itemByName('machiningBoundarySel').value
+        sels = v.getCurveSelections()
+        s = sels.createNewFaceContourSelection()
+        s.inputGeometry = list(faces)
+        s.loopType = adsk.cam.LoopTypes.OnlyOutsideLoops
+        v.applyCurveSelections(sels)
     return f
 
 
@@ -6482,6 +6519,24 @@ class _Side:
         if self.facing:
             ops['main'].append(self.face_op('finish', 'false', ' (finish)', 0))
 
+    def _slope_ops(self):
+        """The sloped faces facing this setup that the chamfering bit does not cut:
+        a 3D adaptive clearing with the 3.175 mm end mill inside their silhouette,
+        leaving SLOPE_ALLOWANCE, then parallel passes of the ball end mill
+        (BALL_ENDMILLS, build's `ball`) over them (conventions.md, "Sloped faces")."""
+        faces = [s['face'] for s in self.a['sloped_faces'] if s['side'] == self.side]
+        if not faces:
+            return
+        b, setup, ops = self.b, self.setup, self.ops
+        desc, stepover = BALL_ENDMILLS[self.plan['ball']]
+        ops['main'].append(b.op(setup, 'adaptive', (ENDMILL, 'rough'), 'Slopes (rough)',
+                                dict(SLOPE_ROUGH), _sel_boundary(faces), barrier=True))
+        ball_r = float(self.plan['ball']) / 2
+        ops['main'].append(b.op(setup, 'parallel', desc, 'Slopes', dict(
+            SLOPE_FINISH, stepover='%gmm' % stepover,
+            boundaryOffset='%gmm' % round(ENDMILL_D - ball_r - SLOPE_OVERRUN, 4)),
+            _sel_boundary(faces), barrier=True))
+
     def _chamfer_ops(self):
         """The modelled chamfers and the deburrs."""
         a, b, setup = self.a, self.b, self.setup
@@ -7051,6 +7106,7 @@ def _side_ops(b, setup, a, side, plan, warnings):
     s._passes()
     s._small_tool_ops()
     s._finish_ops()
+    s._slope_ops()
     s._chamfer_ops()
     s._tab_cut()
     return s.ops
@@ -7415,18 +7471,26 @@ def build(args):
                            ', '.join(sorted({'%g' % h['dia'] for h in a['side_holes']})),
                            'it' if len(a['side_holes']) == 1 else 'them',
                            'it' if len(a['side_holes']) == 1 else 'them'))
-    if a['sloped_faces']:
-        sl = a['sloped_faces']
-        warnings.append('%d sloped face%s (%s mm2 in all, at %s degrees from level), such as '
-                        'chamfers at another angle than 45 degrees or wider than %g mm: the '
-                        'end mills cut only level floors and upright walls, and the chamfering '
-                        'bit only 45-degree chamfers up to that width, so nothing cuts %s and '
-                        'the copper there is left square; chamfer %s by hand, or change the '
-                        'design'
+    ball = '%g' % float(args.get('ball', 3.175))
+    if ball not in BALL_ENDMILLS:
+        raise RuntimeError('"ball" must be one of %s (mm)' % ', '.join(BALL_ENDMILLS))
+    cut = [f for f in a['sloped_faces'] if f['side'] == 'top' or sides == 2]
+    if cut:
+        warnings.append('%d sloped face%s (%s mm2 in all, at %s degrees from level): roughed '
+                        'by a 3D adaptive clearing with the %g mm end mill, leaving %g mm, and '
+                        'finished by parallel passes of the %s, %g mm apart ("Slopes (rough)" '
+                        'and "Slopes"); check them in the simulation'
+                        % (len(cut), '' if len(cut) == 1 else 's',
+                           '%g' % round(sum(f['area_mm2'] for f in cut), 1),
+                           ', '.join(sorted({'%g' % f['slope_deg'] for f in cut})),
+                           ENDMILL_D, SLOPE_ALLOWANCE, BALL_ENDMILLS[ball][0],
+                           BALL_ENDMILLS[ball][1]))
+    sl = [f for f in a['sloped_faces'] if f not in cut]
+    if sl:
+        warnings.append('%d sloped face%s on the bottom (%s mm2 in all), which one setup does '
+                        'not machine: nothing cuts %s; pass "sides": 2 to cut %s'
                         % (len(sl), '' if len(sl) == 1 else 's',
                            '%g' % round(sum(f['area_mm2'] for f in sl), 1),
-                           ', '.join(sorted({'%g' % f['slope_deg'] for f in sl})),
-                           round(CHAMFER_REACH - CHAMFER_TIP_MIN, 2),
                            'it' if len(sl) == 1 else 'them', 'it' if len(sl) == 1 else 'them'))
     under = [c for c in a['chamfers'] if c['side'] == 'bottom']
     if under and sides == 1:
@@ -7451,6 +7515,7 @@ def build(args):
         'taps': {str(k): v for k, v in (args.get('taps') or {}).items()},
         'face': args.get('face', True),
         'chamfer': args.get('chamfer', True),
+        'ball': ball,
         'sides': sides,
         'outline': outline,
         'ends': ends,

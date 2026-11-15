@@ -137,7 +137,8 @@ Top setup:
 8. Thread mills cut the threads.
 9. T3 finishes the plain bores, and the pocketed holes with a single-depth 2D pocket (`Hole pocket 7.00 (finish)`), after the drills and thread mills, so that the finishing pass cleans up the burrs they leave on the bores' floors and edges. Holes bored to a tap size keep their finishing pass in step 5, before the thread mill, which needs the hole at its final size.
 10. T3 finishes the face, taking off the last 0.2 mm in one pass.
-11. The chamfering bit deburrs, in three operations:
+11. Sloped faces other than the chamfers, facing this setup (see "Sloped faces").
+12. The chamfering bit deburrs, in three operations:
     - "Deburr": the edges of the top face, with those of any other face level with it, such as an island's top.
     - "Deburr pocket floors": the edges where walls fall away from each pocket floor, at the part's sides, into a deeper pocket, and round a hole or window through the floor. `build` works out the bit's tip offset for each floor from the part round its edges: rays cast from three points along each edge find the nearest copper above and below the floor, and of the offsets from 0.1 mm to the most the floors, holes and tabs below allow, it takes the deepest at which the bit, in the cut and in its leads, which take it 0.32 mm farther out over the drop, keeps 0.1 mm off the part at the most of those points; in window machining it also keeps 0.1 mm inside the outline cut's groove, one end mill wide, since the stock beyond it is copper too. A hole's rim that the bit clears at no offset, as where a wall rises too near the rim for the bit's body, is left out, and `build` warns about it. A deeper point takes the bit's axis farther out over the drop and lowers the cone's top, so the bit clears walls rising beside the edge better, but comes nearer the far side of a narrow drop, such as a groove. The cone's top stays 0.1 mm above the floor, where the bit's body would rub it (rule DB3), and in a hole the offset stays 0.21 mm under the hole's radius, where Fusion's leads would meet the far side.
     - "Deburr counterbores": the edge of each hole that goes on down from a counterbore's floor, which the face's deburr does not reach; the point goes down the hole below, 0.5 mm past the chamfer, or less above a blind hole's bottom.
@@ -150,7 +151,7 @@ Two operations whose footprints overlap keep their order, so a pocket's entry ho
 A face, an end cut and the chamfering bit's operations keep their places among all the others: a face sets the height the next operations start at, and the chamfers and deburrs come last.
 While an operation for the tool in the spindle can run, the next one does; which tool comes next is searched for every way, for the fewest changes in all.
 
-The bottom setup repeats steps 2–11 for the bottom-side features, with no corner chains, and with no main entry hole of its own when the top setup's goes through the stock; its outline stops at the bottom of the tab band.
+The bottom setup repeats steps 2–12 for the bottom-side features, with no corner chains, and with no main entry hole of its own when the top setup's goes through the stock; its outline stops at the bottom of the tab band.
 With stock of the part's size, or stock that holds the part by its sides, there is no main entry hole, outline, tab entry hole or outline between tabs, in either setup. A part held by its sides gets the end cut, rough, as the top setup's first operation, and its finishing pass with the other T3 passes; an end cut by the 6 mm end mill repeats its last pass instead, within the one operation.
 
 A drill only cuts what the end mill cannot cut first: the main entry hole is drilled from the stock top because the first end mill cut enters through it, and every other hole waits until the end mill has cleared the stock above it.
@@ -194,6 +195,15 @@ The edges are not deburred unless `chamfer` is set, since the lab's own squaring
 The program assumes the stock's nominal size, centred on the part along the jaws.
 On the machine, place the origin along the jaws half the stock's nominal length from the middle of its measured length, not on its end, so that each end loses the same copper.
 Across the jaws the stock lies against the fixed jaw, and its front side, wherever its tolerance puts it, still loses copper.
+
+## Sloped faces
+
+A face neither level nor upright that the chamfering bit does not cut (a chamfer at another angle than 45°, or wider than 1.4375 mm) is cut in two operations, after the finishing passes and before the deburrs:
+
+- "Slopes (rough)": a 3D adaptive clearing with T2, the 3.175 mm end mill, bounded by the slopes' outer loops, the tool's edge allowed out to the loop and its centre past it, leaving 0.2 mm, with a 0.5 mm optimal load and a 1 mm maximum stepdown.
+- "Slopes": parallel passes of the ball end mill (`ball`: Makera Metal - 3.175*10mm, 0.2 mm apart, by default; Makera Ball Endmill Metal - 6*18mm, 0.35 mm apart, with `ball: 6`), leaving scallops about 3 and 5 µm high. The ball's centre stays within the slopes' outer loops, offset by the outline cut's width less the ball's radius and less 1 mm, since Fusion's passes run up to 0.81 mm past their boundary: so where a slope runs out to the outline, the ball stays inside the outline cut's slot, and does not cut the tabs or the stock beyond it.
+
+The ball end mills take the Spiral O end mills' Copper rule: 6000 rpm, 200 mm/min.
 
 ## Entry holes
 

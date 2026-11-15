@@ -1258,7 +1258,7 @@ def _add_cuts(surf, setup, o, t, cuts, to_world, top, in_tabs):
     as (ax, ay, az, bx, by, bz, cz, tool radius, operation index): the tool's
     tip ran from a to b, and its body rises from there towards cz, the stock top.
     A drill's tip is raised to where its point reaches full width."""
-    kind = 'drill' if t['type'] == 'drill' else 'thread' if o.strategy == 'thread' else         'chamfer' if t['type'] == 'chamfer mill' else 'mill'
+    kind = 'drill' if t['type'] == 'drill' else 'thread' if o.strategy == 'thread' else         'chamfer' if t['type'] == 'chamfer mill' else 'ball' if t['type'] == 'ball end mill' else 'mill'
     lift = 0.0
     if kind == 'drill' and t['tip_angle']:
         lift = t['d'] / 2 / math.tan(math.radians(t['tip_angle']) / 2)
@@ -1394,6 +1394,15 @@ def _probe(px, py, pz, cands, ops):
             # the chamfering bit's body: it covers nothing, but may not touch
             if r - d > GOUGE_TOL and h > -SHOULDER_CLEAR:
                 gouges.append((min(r - d, h + SHOULDER_CLEAR), k))
+            continue
+        if kind == 'ball' and h < r:
+            # below the ball's centre the tool is the ball: the point is inside
+            # it when nearer its centre, r above the tip, than r
+            dist = math.hypot(d, r - h)
+            if dist <= r + UNCUT_TOL:
+                covered = True
+                if r - dist > GOUGE_TOL:
+                    gouges.append((r - dist, k))
             continue
         if h >= -UNCUT_TOL:
             covered = True
