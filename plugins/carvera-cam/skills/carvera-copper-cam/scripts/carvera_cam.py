@@ -5379,9 +5379,19 @@ def _shelf_regions(root, a, sk, pocket_entries):
                 ccw = sum(r0[i - 1][0] * r0[i][1] - r0[i][0] * r0[i - 1][1]
                           for i in range(len(r0))) > 0
                 pc0 = rings[2].profileCurves.item(0)
-                s0 = pc0.sketchEntity.startSketchPoint.geometry
-                if math.hypot(s0.x - r0[0][0], s0.y - r0[0][1]) > 1e-4:
-                    ccw = not ccw
+                ent = pc0.sketchEntity
+                if hasattr(ent, 'startSketchPoint'):
+                    s0 = ent.startSketchPoint.geometry
+                    if math.hypot(s0.x - r0[0][0], s0.y - r0[0][1]) > 1e-4:
+                        ccw = not ccw
+                else:
+                    # a closed sketch curve (a circle or an ellipse) has no start point:
+                    # compare its direction at the ring's first point with the ring's first step
+                    ev = ent.geometry.evaluator
+                    ok, t = ev.getParameterAtPoint(adsk.core.Point3D.create(r0[0][0], r0[0][1], 0))
+                    ok, d = ev.getFirstDerivative(t)
+                    if d.x * (r0[1][0] - r0[0][0]) + d.y * (r0[1][1] - r0[0][1]) < 0:
+                        ccw = not ccw
                 regions[k] = ({'curves': curves, 'clockwise': not ccw, 'keys': [],
                                'rings': (rings[0], rings[1], None), 'side': side, 'z': z,
                                'face': f['face']}, pt,
