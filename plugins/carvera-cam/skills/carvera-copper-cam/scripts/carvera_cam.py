@@ -3640,17 +3640,27 @@ def _sel_faces(param, faces):
     return f
 
 
-def _sel_pocket_regions(faces, regions, top):
+def _sel_pocket_regions(faces, regions, top, bounded=()):
     # Floors and closed chains go in one applyCurveSelections: a second apply on
     # the same parameter drops the pocket selections made by the first.
     # The API takes a chain's side from its first curve's direction seen along the
     # setup's tool axis: a clockwise chain pockets everything outside it, so
     # clockwise chains are reverted. A chain clockwise from +Z runs
     # counter-clockwise seen by the bottom setup.
+    # A floor whose tempId is in `bounded`, one open to the side that no pass
+    # cuts (see _make_layout), is pocketed inside its outer loop instead: a
+    # pocket selection of such a floor takes some of its edges for open ones, and
+    # on the portaPLUTO midplate it ran 0.5 mm onto the shelf beside one.
     def f(params):
         v = params.itemByName('pockets').value
         sels = v.getCurveSelections()
         for face in faces:
+            if face.tempId in bounded:
+                s = sels.createNewFaceContourSelection()
+                s.inputGeometry = [face]
+                s.loopType = adsk.cam.LoopTypes.OnlyOutsideLoops
+                s.sideType = adsk.cam.SideTypes.AlwaysInsideSideType
+                continue
             s = sels.createNewPocketSelection()
             s.inputGeometry = [face]
         for r in regions:
@@ -5180,6 +5190,7 @@ def _make_layout(design, a, plan, warnings):
     ring = _loop_ring(loop)
     window_rings = [_loop_ring(w['loop']) for w in a['windows']]
     open_passes = {}
+    closed_open = set()  # floors open to the side that no pass cuts, pocketed as closed ones
     a_floors = a['floors']
     step = 0.6 * ENDMILL_D / 10
     for f in a_floors:
@@ -5250,8 +5261,26 @@ def _make_layout(design, a, plan, warnings):
                     'side': f['side'], 'depth': f['depth'], 'drill': True}
         paths = [pth for k, pth in sorted(passes, key=lambda kp: kp[0])]
         if not paths:
-            warnings.append('the pocket open to the side at z=%g mm has no walls to run '
-                            'passes along, so nothing cuts it' % f['z'])
+            # no pass can be made: pocket the floor as a closed pocket instead,
+            # entered down a hole drilled where it is most open, as long as the
+            # end mill's entry fits there and nothing above it is in the way; it
+            # is pocketed inside its outer loop (_sel_pocket_regions), so only a
+            # floor with no inner loop, which that would pocket over
+            c, x, y, _ = _pocket_entry(f['face'])
+            up = _normal(f['face']).z > 0
+            if f['face'].loops.count == 1 and c >= ENTRY_R and _column_clear(f['face'].body, x, y, f['face'].pointOnFace.z,
+                                              up, TOOL_R - 0.0005):
+                pocket_entries[f['face'].tempId] = {
+                    'point': sk.sketchPoints.add(adsk.core.Point3D.create(x, y, 0)),
+                    'side': f['side'], 'depth': f['depth'], 'drill': True}
+                closed_open.add(f['face'].tempId)
+                warnings.append('the pocket open to the side at z=%g mm has no walls to run '
+                                'passes along: it is pocketed as a closed pocket instead, entered '
+                                'down a hole at x, y = (%.2f, %.2f) mm, so check it'
+                                % (f['z'], mm(x), mm(y)))
+            else:
+                warnings.append('the pocket open to the side at z=%g mm has no walls to run '
+                                'passes along, so nothing cuts it' % f['z'])
         open_passes[f['face'].tempId] = paths
     # the holes' centres, where a pocket that cuts a hole enters (hole_pocket)
     hole_centres = {h['face'].tempId: sk.sketchPoints.add(adsk.core.Point3D.create(
@@ -5260,7 +5289,8 @@ def _make_layout(design, a, plan, warnings):
             'entry': entry, 'hole_centres': hole_centres, 'ends': ends, 'pocket_entries': pocket_entries, 'narrow': narrow,
             'outline': pieces,
             'window_entries': window_entries, 'window_tops': window_tops, 'slots': slots,
-            'small_pockets': small_pockets, 'open_passes': open_passes}
+            'small_pockets': small_pockets, 'open_passes': open_passes,
+            'closed_open': closed_open}
 
 
 def _end_tool(plan):
@@ -6089,8 +6119,12 @@ class _Side:
                     if c is None and f['face'].tempId in self.slot_floors:
                         continue  # too narrow for the 3.175: a small end mill cuts it, by its slot
                     if c is None:
+                        # a floor open to the side that no pass cuts is pocketed as
+                        # a closed one (see _make_layout)
+                        is_open = f['side_open'] and not (
+                            lay and f['face'].tempId in lay.get('closed_open', ()))
                         units.append((f['face'], None, f['depth'],
-                                      [e['point']] if e and e['point'] else [], f['side_open']))
+                                      [e['point']] if e and e['point'] else [], is_open))
                     elif all(c is not u[1] for u in units):
                         ents = self.side_entries
                         units.append((None, c, f['depth'],
@@ -6221,7 +6255,8 @@ class _Side:
                                         pts.append(p)
                             ops['main'].append(b.op(setup, 'pocket2d', tk, nm, gp, _both(
                                 _sel_pocket_regions([u[0] for u in gu if u[0] is not None],
-                                                    [u[1] for u in gu if u[1] is not None], top),
+                                                    [u[1] for u in gu if u[1] is not None], top,
+                                                    lay.get('closed_open', ()) if lay else ()),
                                 _sel_faces('predrillPositions', pts), sel)))
             if which == 'rough':
                 ops['main'] += self.pre_drills(
