@@ -1610,13 +1610,16 @@ class Builder:
         # crashed with an access violation at a height's reference or at an open
         # chain of sketch curves
         later = {k[:-len('ref')] for k, v in params.items() if isinstance(v, list)}
+        # a 2D adaptive made from a pocket's parameters (_rough_with_6mm) has no
+        # stepover or compensation of its own: those are left out
+        put = _try_set if strategy == 'adaptive2d' else _set
         for k, v in params.items():
             if not any(k.startswith(h) for h in later):
-                _set(oi.parameters, k, v)
+                put(oi.parameters, k, v)
         op = setup.operations.add(oi)
         for k, v in params.items():
             if any(k.startswith(h) for h in later) and not isinstance(v, list):
-                _set(op.parameters, k, v)
+                put(op.parameters, k, v)
         for k, v in params.items():
             if isinstance(v, list):
                 op.parameters.itemByName(k).value.value = v
@@ -7164,6 +7167,10 @@ ROUGH_6MM = END_ENDMILLS[1][0]  # Spiral O Metal 6*17mm DLC
 # room (cm) round a floor's most open point that the 6 mm end mill needs for
 # its smallest helix, 0.6 mm across (_rough_with_6mm), and Fusion's tolerance
 HELIX_ROOM_6MM = (END_ENDMILLS[1][1] + 0.6) / 20 + 5 * POCKET_TOL / 10
+# its 2D adaptive clearing (mm): a tenth of its width at a time, at most 12 mm
+# deep, 0.7 of its 17 mm flute
+ADAPTIVE_LOAD_6MM = 0.6
+ADAPTIVE_STEPDOWN_6MM = 12
 
 
 def _rough_with_6mm(b, ops):
@@ -7187,6 +7194,11 @@ def _rough_with_6mm(b, ops):
     # helices down to 0.6 mm across, so that it ramps rather than plunges into
     # narrow floors (E4)
     helix = {'rampType': "'helix'", 'minimumRampDiameter': '0.6mm'}
+    # the pockets and windows by a 2D adaptive clearing: a light cut at nearly
+    # the flute's whole depth, which on the midplate took the larger window in
+    # 29 min against 125 min for a 2D pocket stepping down 0.3 mm
+    adaptive = dict(helix, optimalLoad='%gmm' % ADAPTIVE_LOAD_6MM, doMultipleDepths='true',
+                    maximumStepdown='%gmm' % ADAPTIVE_STEPDOWN_6MM)
     out = []
     # each window's stages, which all windows name alike: a window's run from
     # its "Window 0 to ..." on
@@ -7222,12 +7234,13 @@ def _rough_with_6mm(b, ops):
                     params = dict(g[0].params, **helix)
                     params.update({k: v for k, v in g[-1].params.items()
                                    if k.startswith('bottomHeight')})
-                    out.append(_bounded(_Pending(p.setup, p.strategy, (ROUGH_6MM, None),
+                    params.update(adaptive)
+                    out.append(_bounded(_Pending(p.setup, 'adaptive2d', (ROUGH_6MM, None),
                                                  'Window (6 mm)', params, g[0].select,
                                                  g[0].barrier)))
             else:
-                out.append(_bounded(_Pending(p.setup, p.strategy, (ROUGH_6MM, None),
-                                             p.name + ' (6 mm)', dict(p.params, **helix),
+                out.append(_bounded(_Pending(p.setup, 'adaptive2d', (ROUGH_6MM, None),
+                                             p.name + ' (6 mm)', dict(p.params, **adaptive),
                                              p.select, p.barrier)))
             p.params = dict(p.params, useRestMachining='true',
                             restMaterialCutterDiameter='%gmm' % END_ENDMILLS[1][1])
@@ -8146,7 +8159,8 @@ def _drop_empty_ops(cam, adjusted):
         for o in s.allOperations:
             if o.isSuppressed:
                 continue
-            if o.strategy == 'pocket2d' and '(6 mm)' in o.name and                     'no passes' in (o.warning or '').lower():
+            warn = (o.warning or '').lower()
+            if o.strategy in ('pocket2d', 'adaptive2d') and '(6 mm)' in o.name and                     ('no passes' in warn or 'toolpath is empty' in warn):
                 # its pockets are all too small for the 6 mm end mill, which would
                 # cost a tool change by hand for nothing; the 3.175 mm rest pass
                 # after it cuts them whole
