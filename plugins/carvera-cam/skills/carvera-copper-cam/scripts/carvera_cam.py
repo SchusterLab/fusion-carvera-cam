@@ -492,17 +492,74 @@ def _ring_area(ring):
     return abs(sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]))) / 2
 
 
-def _outline_loop(faces):
-    """The part's outline: the outer loop of the top or bottom face enclosing more area,
-    or of any other level face of the body that encloses more.
+_SILHOUETTES = {}  # body entityToken -> (loop, ring); keeps the temporary body alive
 
-    A pocket that opens to the side notches one face's loop; the other face's
-    loop is then the outline at the tabs' height. A part whose top and bottom
-    faces are small pads standing proud of a plate has the plate's floor as
-    its outline.
+
+def _silhouette_loop(body):
+    """The outer loop of the part's outline seen along Z, and its XY polygon (cm).
+
+    The outline is the union of the body's sections just above and below the
+    height of every level face, and halfway between those heights. A 2.5-axis
+    part changes its section only at those heights, and a flat sloped face
+    reaches furthest out at one of its ends, which lie at them too. So the union
+    is the whole outline, also where a pocket open to the side notches every
+    level face's loop at its own height. Returns (None, None) if Fusion cannot
+    make the union.
     """
-    best = None
+    # a temporary body, such as the turned copy analyze works on, has no entity
+    # token: key on the body's box and the sum of its vertices instead, which
+    # tells a body from a copy of it turned over in the same box
+    bb = body.boundingBox
+    vs = [v.geometry for v in body.vertices]
+    key = tuple(round(v, 5) for v in bb.minPoint.asArray() + bb.maxPoint.asArray()) + \
+        tuple(round(sum(getattr(p, c) for p in vs), 4) for c in 'xyz') + (body.faces.count,)
+    if key in _SILHOUETTES:
+        return _SILHOUETTES[key][1:]
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    zs = sorted({round(f.pointOnFace.z, 6) for f in body.faces
+                 if isinstance(f.geometry, adsk.core.Plane) and abs(_normal(f).z) > 0.99})
+    levels = [z + d for z in zs for d in (-1e-4, 1e-4)] + \
+        [(z0 + z1) / 2 for z0, z1 in zip(zs, zs[1:])]
+    union = None
+    for z in levels:
+        if not bb.minPoint.z < z < bb.maxPoint.z:
+            continue
+        w = tb.planeIntersection(body, adsk.core.Plane.create(
+            adsk.core.Point3D.create(0, 0, z), adsk.core.Vector3D.create(0, 0, 1)))
+        f = tb.createFaceFromPlanarWires([w]) if w is not None else None
+        if f is None:
+            continue
+        m = adsk.core.Matrix3D.create()
+        m.translation = adsk.core.Vector3D.create(0, 0, -z)
+        tb.transform(f, m)
+        if union is None:
+            union = f
+        elif not tb.booleanOperation(union, f, adsk.fusion.BooleanTypes.UnionBooleanType):
+            return None, None
+    if union is None or union.faces.count != 1:
+        return None, None
+    lp = [lp for lp in union.faces.item(0).loops if lp.isOuter][0]
+    _SILHOUETTES[key] = (union, lp, _loop_ring(lp))
+    return lp, _SILHOUETTES[key][2]
+
+
+def _outline_loop(faces):
+    """The part's outline: the outer loop of its silhouette seen along Z (see
+    _silhouette_loop); failing that, the outer loop of the top or bottom face
+    enclosing more area, or of any other level face of the body that encloses more.
+
+    A pocket that opens to the side notches the loop of every level face at its
+    height. A level face's loop then runs round the notch, inside the part at
+    other heights, and the tool cutting between the tabs along it runs into the
+    part, so the silhouette comes first. A part whose top and bottom faces are
+    small pads standing proud of a plate has the plate's outline as its outline.
+    """
     faces = list(faces)
+    if faces:
+        lp, ring = _silhouette_loop(faces[0].body)
+        if lp is not None:
+            return lp, ring
+    best = None
     if faces:
         ids = {f.tempId for f in faces}
         faces += [f for f in faces[0].body.faces if f.tempId not in ids and
