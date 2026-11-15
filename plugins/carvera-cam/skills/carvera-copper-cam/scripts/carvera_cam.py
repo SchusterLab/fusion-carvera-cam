@@ -7362,6 +7362,18 @@ def build(args):
         raise RuntimeError('build has no recipe mode any more: it makes every operation itself')
     if 'stock' not in args:
         raise RuntimeError('args["stock"] is required: {"x":..,"y":..,"z":..} in mm')
+    # a thread's pre-drill for this part only, in place of threads.toml's, such
+    # as {"M2": "1.6*9.7mm Drill"}; this module is loaded afresh for every call,
+    # so the change lasts for this build only
+    library = Tools() if args.get('tap_drills') else None
+    for name, drill in (args.get('tap_drills') or {}).items():
+        if name not in THREADS or THREADS[name][1] is None:
+            raise RuntimeError('tap_drills: %r is not a drilled thread (%s)' % (
+                name, ', '.join(n for n, t in THREADS.items() if t[1])))
+        if not library.has(drill):
+            raise RuntimeError('tap_drills: no drill %r in the tool library' % drill)
+        THREADS[name] = (THREADS[name][0], drill) + THREADS[name][2:]
+        THREAD_RECIPES[name] = dict(THREAD_RECIPES[name], drill=drill)
     design = _design()
     # before reading the body: deleting an earlier build's sketches and vises
     # recomputes any feature added after them, which would leave stale faces
