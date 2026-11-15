@@ -58,7 +58,12 @@ So a program never calls another tool by one of those three numbers, which the o
 | | other drills: tap drills and plain holes (0.152–3.175 mm) | as T1 |
 | | Carvera thread mills, M2 to M4 | 10000 rpm; M2 100 mm/min, M2.5 150 mm/min, M3 and M4 200 mm/min |
 | | chamfering bit, 1/8″ shank | 6000 rpm, 200 mm/min |
-| | Spiral O Metal 6 × 17 mm, for end cuts deeper than T2 reaches | as T2, but plunge 50 mm/min |
+| | Spiral O Metal 6 × 17 mm, for end cuts deeper than T2 reaches, and roughing with `rough: 6` | as T2, but plunge 50 mm/min |
+| | ball end mills: Makera Metal 3.175 × 10 mm, or the 6 × 18 mm one with `ball: 6` | as T2 |
+
+A tool with a 6 mm shank (the 6 mm end mill and the 6 mm ball end mill) does not fit the tool changer, so the operator puts it in by hand: it takes a slot from T7 up, after the tools that do fit, and each setup runs every such tool in one block, as early as the operations it follows allow, so that the operator is at the machine for the change. The run order counts a change to or from one as 100 changes (`MANUAL_CHANGE`).
+
+**Roughing with the 6 mm end mill** (`rough: 6`). It roughs the face, every pocket and window, and the slopes first, ramping in on a helix down to 0.6 mm across, not down the 3.175 mm entry holes, which are narrower than it; a window it reaches through in one pocket, with its 17 mm flute. Each floor with only an outer loop is pocketed inside that loop, since Fusion's pocket selection runs the tool past an edge that drops into a deeper pocket. A floor too narrow for its smallest helix is left to T2. T2's rough pockets and window stages then clear only what it left, by rest machining from its 6 mm diameter; an empty one is suppressed. Its slope clearing takes a 1 mm optimal load and a 2 mm stepdown. The outline cut stays with T2, since its slot's width sets the tabs.
 
 With the lab's operation order (see below), that usually puts the small end mills first, then the drills, the thread mills and the chamfering bit. A drill that pre-drills a hole a small end mill bores (step 3), or drills a hole that opens in a pocket floor (step 5), runs earlier and so takes its slot ahead of the small end mills.
 

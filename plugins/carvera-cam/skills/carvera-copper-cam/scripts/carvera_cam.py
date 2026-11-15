@@ -87,6 +87,12 @@ CHAMFER = 'Chamfering Bit - 1/8'
 BALL_ENDMILLS = {'3.175': ('Makera Metal - 3.175*10mm', 0.2),
                  '6': ('Makera Ball Endmill Metal - 6*18mm', 0.35)}
 SLOPE_ALLOWANCE = 0.2
+# Tools with a 6 mm shank, which the Carvera's tool changer does not take: they
+# go in by hand, so they get slots from T7 up (Tools.get), and each setup runs
+# them together (_fewest_changes counts a change to or from one as MANUAL_CHANGE
+# changes), as early as the operations they follow allow
+SHANK_6MM = {END_ENDMILLS[1][0], BALL_ENDMILLS['6'][0]}
+MANUAL_CHANGE = 100
 SLOPE_ROUGH = {'boundaryMode': "'selection'", 'boundaryContainment': "'outside'",
                'boundaryOffset': '0mm', 'useStockToLeave': 'true', 'simpleStockToLeave': 'true',
                'stockToLeave': '%gmm' % SLOPE_ALLOWANCE, 'optimalLoad': '0.5mm',
@@ -1358,6 +1364,11 @@ class Tools:
         # of them never calls another tool by its number (conventions.md, "Tool slots")
         fixed = {(DRILL_3175, DRILL_3175): 1, (ENDMILL, 'rough'): 2, (ENDMILL, 'finish'): 3}
         number = fixed.get((desc, key)) or 4 + sum(1 for n, _, _ in self.order if n > 3)
+        if desc in SHANK_6MM:
+            # the Carvera's tool changer takes the 1/8" shanks; a 6 mm shank goes
+            # in by hand, so these come after its six slots (_slot_order asks for
+            # them last)
+            number = max(number, 7)
         tool.parameters.itemByName('tool_number').expression = str(number)
         preset = None
         for name in PRESET_NAMES:
@@ -1826,6 +1837,15 @@ def _footprint(select, params):
                 for f in ents:
                     area.fill([_loop_ring(lp) for lp in f.loops if lp.isOuter])
                 continue
+            if s.kind == 'FaceContour' and name == 'machiningBoundarySel':
+                # a 3D operation's boundary (_sel_boundary): inside the faces'
+                # outer loops, and out past them as far as a 6 mm tool reaches
+                for f in ents:
+                    rings = [_loop_ring(lp) for lp in f.loops if lp.isOuter]
+                    area.fill(rings)
+                    for r in rings:
+                        area.band(r, 0.6)
+                continue
             if s.kind == 'FaceContour':
                 for f in ents:
                     for lp in f.loops:
@@ -1869,6 +1889,20 @@ def _run_order(ops):
     return _lookahead_order(ops)
 
 
+def _manual(tool_key):
+    """Whether a change to or from this tool is made by hand (SHANK_6MM)."""
+    return tool_key is not None and tool_key[0] in SHANK_6MM
+
+
+def _change_cost(cur, t):
+    """What changing from tool `cur` to `t` costs the run order: 0 for none, 1
+    for the tool changer, MANUAL_CHANGE when either goes in by hand, so that
+    the tools put in by hand run in as few blocks as the operations allow."""
+    if t == cur:
+        return 0
+    return MANUAL_CHANGE if _manual(t) or _manual(cur) else 1
+
+
 def _fewest_changes(before, tool, budget=200000):
     """The order of ops 0..n-1 (op j after the ops in bitmask before[j]) with
     the fewest changes of `tool`, or None past `budget` states searched. Each
@@ -1902,7 +1936,7 @@ def _fewest_changes(before, tool, budget=200000):
         for t in dict.fromkeys(tool[j] for j in ready(done)):
             nd, seq = run_tool(done, t)
             c, rest = best(nd, t)
-            cand = (c + (t != cur), tuple(seq) + rest)
+            cand = (c + _change_cost(cur, t), tuple(seq) + rest)
             if out is None or cand < out:
                 out = cand
         memo[key] = out
@@ -1940,6 +1974,11 @@ def _lookahead_order(ops):
         same = [j for j in ready if tool[j] == cur]
         if same:
             return same[0]
+        if _manual(cur) and first is None:
+            # another tool put in by hand while the operator is at the machine
+            same = [j for j in ready if _manual(tool[j])]
+            if same:
+                return same[0]
         if first is not None:
             return next(j for j in ready if tool[j] == first)
         # a tool all of whose ops left can run now, so that it is done with
@@ -1955,7 +1994,7 @@ def _lookahead_order(ops):
         while state[0]:
             j = pick(state[0], cur, first, state[1])
             first = None
-            k += tool[j] != cur
+            k += _change_cost(cur, tool[j])
             cur = tool[j]
             run(state, j)
         return k
@@ -5724,7 +5763,7 @@ def _slot_order(needed):
             return 0
         if desc == ENDMILL:
             return 1 if key == 'rough' else 2
-        return 3
+        return 4 if desc in SHANK_6MM else 3
     return sorted(needed, key=rank)  # stable, so the rest keep their order of use
 
 
@@ -6537,12 +6576,12 @@ class _Side:
         b, setup, ops = self.b, self.setup, self.ops
         desc, stepover = BALL_ENDMILLS[self.plan['ball']]
         ops['main'].append(b.op(setup, 'adaptive', (ENDMILL, 'rough'), 'Slopes (rough)',
-                                dict(SLOPE_ROUGH), _sel_boundary(faces), barrier=True))
+                                dict(SLOPE_ROUGH), _sel_boundary(faces)))
         ball_r = float(self.plan['ball']) / 2
         ops['main'].append(b.op(setup, 'parallel', desc, 'Slopes', dict(
             SLOPE_FINISH, stepover='%gmm' % stepover,
             boundaryOffset='%gmm' % round(ENDMILL_D - ball_r - SLOPE_OVERRUN, 4)),
-            _sel_boundary(faces), barrier=True))
+            _sel_boundary(faces)))
 
     def _chamfer_ops(self):
         """The modelled chamfers and the deburrs."""
@@ -7111,12 +7150,189 @@ def _side_ops(b, setup, a, side, plan, warnings):
     s._entries()
     s._plan_cuts()
     s._passes()
+    s._slope_ops()
     s._small_tool_ops()
     s._finish_ops()
-    s._slope_ops()
     s._chamfer_ops()
     s._tab_cut()
+    if plan.get('rough') == '6':
+        _rough_with_6mm(b, s.ops)
     return s.ops
+
+
+ROUGH_6MM = END_ENDMILLS[1][0]  # Spiral O Metal 6*17mm DLC
+# room (cm) round a floor's most open point that the 6 mm end mill needs for
+# its smallest helix, 0.6 mm across (_rough_with_6mm), and Fusion's tolerance
+HELIX_ROOM_6MM = (END_ENDMILLS[1][1] + 0.6) / 20 + 5 * POCKET_TOL / 10
+
+
+def _rough_with_6mm(b, ops):
+    """build's "rough": 6. The 6 mm end mill roughs ahead of the 3.175 mm one,
+    to save time: it takes the slopes' rough clearing over, and roughs each
+    pocket and window first, in an operation of the same name
+    with " (6 mm)" added, after which the 3.175 mm rough pocket only clears what
+    the 6 mm one left (rest machining, by the 6 mm diameter), in the corners.
+    The outline cut stays with the 3.175 mm end mill: its slot's width sets the
+    tabs and the entry holes round the part.
+
+    The 6 mm end mill ramps in on a helix rather than down the 3.175 mm entry
+    holes, which are narrower than it (rule E4), and pockets each floor inside
+    its outer loop (_bounded): with Fusion's pocket selection, which takes some
+    floor edges for open ones, it cut 0.98 mm into the portaPLUTO midplate (G1).
+    A window drilled and pocketed in stages (later_drills) gets one 6 mm pocket
+    through its whole depth, which the 17 mm flute reaches, ahead of the stages."""
+    if b.dry:
+        b.op(None, 'pocket2d', (ROUGH_6MM, None), 'rough (6 mm)', {})  # its tool slot
+        return
+    # helices down to 0.6 mm across, so that it ramps rather than plunges into
+    # narrow floors (E4)
+    helix = {'rampType': "'helix'", 'minimumRampDiameter': '0.6mm'}
+    out = []
+    # each window's stages, which all windows name alike: a window's run from
+    # its "Window 0 to ..." on
+    groups = []
+    for p in ops['main']:
+        if p.tool_key == (ENDMILL, 'rough') and p.strategy == 'pocket2d' and                 re.match(r'Window [\d.]+ to [\d.]+ mm$', p.name):
+            if p.name.startswith('Window 0 to ') or not groups:
+                groups.append([])
+            groups[-1].append(p)
+    stage_group = {id(p): g for g in groups for p in g}
+    for p in ops['main']:
+        rough = p.tool_key == (ENDMILL, 'rough')
+        if rough and p.strategy == 'adaptive':
+            # twice the 3.175 mm end mill's load and stepdown (SLOPE_ROUGH): with
+            # the same, it took 162 min on the portaPLUTO midplate's slope, twice
+            # as long as the 3.175 mm one
+            p.tool_key = (ROUGH_6MM, None)
+            p.params = dict(p.params, optimalLoad='1mm', maximumStepdown='2mm')
+        elif rough and p.name == 'Face':
+            # on a helix: entered down the main entry hole, the 6 mm end mill's
+            # face came out empty ("too small to be reached with given ramping
+            # constraints")
+            p.tool_key = (ROUGH_6MM, None)
+            p.params = dict(p.params, **helix)
+            _helix_only(p)
+        elif rough and p.strategy == 'pocket2d' and p.name.startswith(('Pockets', 'Window')):
+            g = stage_group.get(id(p))
+            if g is not None and p is not groups[0][0]:
+                pass  # the windows' 6 mm pockets went ahead of the first one's stages
+            elif g is not None:
+                # every window's, together, so that they run in one block
+                for g in groups:
+                    params = dict(g[0].params, **helix)
+                    params.update({k: v for k, v in g[-1].params.items()
+                                   if k.startswith('bottomHeight')})
+                    out.append(_bounded(_Pending(p.setup, p.strategy, (ROUGH_6MM, None),
+                                                 'Window (6 mm)', params, g[0].select,
+                                                 g[0].barrier)))
+            else:
+                out.append(_bounded(_Pending(p.setup, p.strategy, (ROUGH_6MM, None),
+                                             p.name + ' (6 mm)', dict(p.params, **helix),
+                                             p.select, p.barrier)))
+            p.params = dict(p.params, useRestMachining='true',
+                            restMaterialCutterDiameter='%gmm' % END_ENDMILLS[1][1])
+        out.append(p)
+    # every operation of a tool put in by hand (the 6 mm end mill's and the
+    # ball end mill's) moves up to just after the first of them, in their own
+    # order, so that they run in one block (_run_order keeps an operation after
+    # those before it that cut where it does). None of them needs what it moves
+    # ahead of: the 6 mm end mill ramps in on a helix, its pockets run after the
+    # shallower ones it moves past have been roughed by it, and the adaptive
+    # clearing makes its own way into the stock at the outline
+    manual = [p for p in out if _manual(p.tool_key)]
+    if manual:
+        rest = [p for p in out if not _manual(p.tool_key)]
+        at = out.index(manual[0])
+        at = len([p for p in out[:at] if not _manual(p.tool_key)])
+        out = rest[:at] + manual + rest[at:]
+    ops['main'] = out
+
+
+class _NoPredrill:
+    """An operation's parameters as a selector sees them, but for the predrill
+    positions, which it discards: an operation that ramps in on a helix must
+    have none, since with keep-tool-down Fusion enters at them, plunging, and
+    ignores the ramp. A selection once made cannot be emptied ("Do not have a
+    valid body"), so it is never made."""
+
+    class _Sink:
+        def __init__(self):
+            self.value = self
+
+    def __init__(self, params):
+        self._params = params
+
+    def itemByName(self, name):
+        return self._Sink() if name == 'predrillPositions' else self._params.itemByName(name)
+
+    def __getattr__(self, name):
+        return getattr(self._params, name)
+
+
+def _helix_only(p):
+    """The _Pending p with no predrill positions (_NoPredrill)."""
+    select = p.select
+
+    def f(params):
+        if select is not None:
+            select(_NoPredrill(params))
+    p.select = f
+    return p
+
+
+def _bounded(p):
+    """The _Pending p with each floor its pocket selects that has only an outer
+    loop pocketed inside that loop, as _sel_pocket_regions does for its
+    `bounded` floors; the other selections stay as they are. Fusion's pocket
+    selection runs the tool past a floor's edge where the floor drops into a
+    deeper pocket, and the 6 mm end mill, running past one on the portaPLUTO
+    midplate, cut 0.97 mm into a boss standing in the deeper pocket (G1). Its
+    footprint stays the one its own selection gave."""
+    select = p.select
+
+    def f(params):
+        select(_NoPredrill(params))
+        v = params.itemByName('pockets').value
+        sels = v.getCurveSelections()
+        kept = []
+        for i in range(sels.count):
+            c = sels.item(i)
+            kind = c.objectType.split('::')[-1]
+            geo = list(c.inputGeometry)
+            if kind in ('PocketSelection', 'FaceContourSelection'):
+                # a floor too narrow for the 6 mm end mill's smallest helix is
+                # left to the 3.175 mm rest pass after it, which cuts it whole:
+                # Fusion plunges where no helix fits (rule E4)
+                geo = [g for g in geo if _pocket_entry(g)[0] >= HELIX_ROOM_6MM]
+                if not geo:
+                    continue
+            if kind == 'PocketSelection' and all(g.loops.count == 1 for g in geo):
+                kept.append(('inside', geo, None))
+            elif kind == 'PocketSelection':
+                kept.append(('pocket', geo, None))
+            elif kind == 'FaceContourSelection':
+                kept.append(('face', geo, (c.loopType, c.sideType)))
+            elif kind == 'ChainSelection':
+                kept.append(('chain', geo, (c.isOpen, c.isReverted)))
+            else:
+                return  # a kind of selection this does not copy: leave it as it is
+        sels.clear()
+        for kind, geo, extra in kept:
+            if kind == 'pocket':
+                s = sels.createNewPocketSelection()
+                s.inputGeometry = geo
+            elif kind == 'chain':
+                s = sels.createNewChainSelection()
+                s.inputGeometry = geo
+                s.isOpen, s.isReverted = extra
+            else:
+                s = sels.createNewFaceContourSelection()
+                s.inputGeometry = geo
+                s.loopType, s.sideType = extra or (adsk.cam.LoopTypes.OnlyOutsideLoops,
+                                                   adsk.cam.SideTypes.AlwaysInsideSideType)
+        v.applyCurveSelections(sels)
+    p.select = f
+    return p
 
 
 def _delete_previous(cam, design):
@@ -7493,6 +7709,13 @@ def build(args):
     ball = '%g' % float(args.get('ball', 3.175))
     if ball not in BALL_ENDMILLS:
         raise RuntimeError('"ball" must be one of %s (mm)' % ', '.join(BALL_ENDMILLS))
+    rough = '%g' % float(args.get('rough', 3.175))  # the 3.175 mm end mill only, or 6 as well
+    if rough not in ('3.175', '6'):
+        raise RuntimeError('"rough" must be 3.175 or 6 (mm)')
+    if rough == '6':
+        warnings.append('the 6 mm end mill (%s) roughs the pockets, the windows and the '
+                        'slopes first, to save time; the 3.175 mm one then roughs only the '
+                        'corners it left, and the face and the outline as before' % ROUGH_6MM)
     cut = [f for f in a['sloped_faces'] if f['side'] == 'top' or sides == 2]
     if cut:
         warnings.append('%d sloped face%s (%s mm2 in all, at %s degrees from level): roughed '
@@ -7535,6 +7758,7 @@ def build(args):
         'face': args.get('face', True),
         'chamfer': args.get('chamfer', True),
         'ball': ball,
+        'rough': rough,
         'sides': sides,
         'outline': outline,
         'ends': ends,
@@ -7874,7 +8098,7 @@ def generate(args=None):
             return
     _fit_thread_passes(cam, adjusted)
     _fit_predrill(cam, adjusted)
-    _drop_empty_deburrs(cam, adjusted)
+    _drop_empty_ops(cam, adjusted)
     report = []
     pending = []
     for s in cam.setups:
@@ -7909,9 +8133,9 @@ def generate(args=None):
                       'operations': report}, indent=1))
 
 
-def _drop_empty_deburrs(cam, adjusted):
-    """Suppress each deburr Fusion found nothing to cut for, and list it under
-    `adjusted`. A deburr selects whole pocket floors, and on a floor no tool
+def _drop_empty_ops(cam, adjusted):
+    """Suppress each deburr, and each rest pass, Fusion found nothing to cut
+    for, and list it under `adjusted`. A deburr selects whole pocket floors, and on a floor no tool
     reaches, such as a sliver left where a hole cuts a pocket's corner, Fusion's
     2D chamfer finds no edge it can follow and makes an empty toolpath; the floor
     has no burr to take off, and the empty operation would stop every program
@@ -7920,14 +8144,34 @@ def _drop_empty_deburrs(cam, adjusted):
         if not s.name.endswith(SETUP_TAG):
             continue
         for o in s.allOperations:
-            if o.isSuppressed or o.strategy != 'chamfer2d' or not o.name.startswith('Deburr'):
+            if o.isSuppressed:
+                continue
+            if o.strategy == 'pocket2d' and '(6 mm)' in o.name and                     'no passes' in (o.warning or '').lower():
+                # its pockets are all too small for the 6 mm end mill, which would
+                # cost a tool change by hand for nothing; the 3.175 mm rest pass
+                # after it cuts them whole
+                o.isSuppressed = True
+                adjusted.append('%s / %s: suppressed, since its pockets are too small for the '
+                                '6 mm end mill' % (s.name, o.name))
                 continue
             if o.hasToolpath and o.isToolpathValid:
                 continue
-            if 'Empty toolpath' in (o.warning or ''):
+            if o.strategy == 'chamfer2d' and o.name.startswith('Deburr') and \
+                    'Empty toolpath' in (o.warning or ''):
                 o.isSuppressed = True
                 adjusted.append('%s / %s: suppressed, since Fusion found no edge to deburr'
                                 % (s.name, o.name))
+            # with "rough": 6, a 3.175 mm rest pass after the 6 mm end mill finds
+            # nothing left where the 6 mm one reached every corner
+            elif o.strategy == 'pocket2d' and _expr_true(o, 'useRestMachining') and \
+                    'empty' in (o.warning or '').lower():
+                o.isSuppressed = True
+                adjusted.append('%s / %s: suppressed, since the 6 mm end mill left nothing '
+                                'for it' % (s.name, o.name))
+
+def _expr_true(o, name):
+    p = o.parameters.itemByName(name)
+    return p is not None and p.expression.strip().lower() == 'true'
 
 
 def _post_programs(cam, folder=None):
