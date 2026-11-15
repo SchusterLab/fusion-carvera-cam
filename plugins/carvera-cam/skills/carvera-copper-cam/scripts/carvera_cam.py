@@ -1363,7 +1363,10 @@ class Tools:
         # T1-T3 are always the same three tools, so that a program without one
         # of them never calls another tool by its number (conventions.md, "Tool slots")
         fixed = {(DRILL_3175, DRILL_3175): 1, (ENDMILL, 'rough'): 2, (ENDMILL, 'finish'): 3}
-        number = fixed.get((desc, key)) or 4 + sum(1 for n, _, _ in self.order if n > 3)
+        # without finishing passes (build's "finish": false) T3 is free, and
+        # the other tools start there
+        first = getattr(self, 'first_free', 4)
+        number = fixed.get((desc, key)) or first + sum(1 for n, _, _ in self.order if n >= first)
         if desc in SHANK_6MM:
             # the Carvera's tool changer takes the 1/8" shanks; a 6 mm shank goes
             # in by hand, so these come after its six slots (_slot_order asks for
@@ -7160,6 +7163,10 @@ def _side_ops(b, setup, a, side, plan, warnings):
     s._tab_cut()
     if plan.get('rough') == '6':
         _rough_with_6mm(b, s.ops)
+    if not plan.get('finish', True) and not b.dry:
+        # build's "finish": false: no finishing passes, which T3 makes; the rough
+        # passes then cut to size (build sets the allowances to 0)
+        s.ops['main'] = [p for p in s.ops['main'] if p.tool_key != (ENDMILL, 'finish')]
     return s.ops
 
 
@@ -7722,6 +7729,14 @@ def build(args):
     ball = '%g' % float(args.get('ball', 3.175))
     if ball not in BALL_ENDMILLS:
         raise RuntimeError('"ball" must be one of %s (mm)' % ', '.join(BALL_ENDMILLS))
+    finish = bool(args.get('finish', True))
+    if not finish:
+        # no finishing passes (T3): the rough face and pockets leave nothing on
+        # the faces and floors for them, and every height from the face is the
+        # face's own; this module is loaded afresh for every call
+        globals()['FACE_ALLOWANCE'] = globals()['POCKET_FLOOR_ALLOWANCE'] = 0.0
+        warnings.append('no finishing passes: the rough passes cut the faces, floors and walls to '
+                        'size, and T3 is free')
     rough = '%g' % float(args.get('rough', 3.175))  # the 3.175 mm end mill only, or 6 as well
     if rough not in ('3.175', '6'):
         raise RuntimeError('"rough" must be 3.175 or 6 (mm)')
@@ -7772,6 +7787,7 @@ def build(args):
         'chamfer': args.get('chamfer', True),
         'ball': ball,
         'rough': rough,
+        'finish': finish,
         'sides': sides,
         'outline': outline,
         'ends': ends,
@@ -7783,6 +7799,7 @@ def build(args):
     }
     side_names = ('top', 'bottom')[:sides]
     tools = Tools()
+    tools.first_free = 4 if finish else 3
     # the layout first, so that the dry run sees the slots and makes the same
     # choices as the real one
     plan['layout'] = _make_layout(design, a, plan, warnings)
@@ -7798,7 +7815,8 @@ def build(args):
     dry = Builder(cam, tools, [], dry=True)
     for side in side_names:
         _side_ops(dry, None, a, side, plan, [])
-    for desc, key in _slot_order(dry.needed):
+    for desc, key in _slot_order([n for n in dry.needed if plan.get('finish', True)
+                                  or n != (ENDMILL, 'finish')]):
         tools.get(desc, key)
     b = Builder(cam, tools, log, outline=_outline_polygon(
         [f for f in (a['top_face'], a['bottom_face']) if f is not None]))
@@ -8112,6 +8130,9 @@ def generate(args=None):
     _fit_thread_passes(cam, adjusted)
     _fit_predrill(cam, adjusted)
     _drop_empty_ops(cam, adjusted)
+    if all(o.isSuppressed or (o.hasToolpath and o.isToolpathValid)
+           for st in cam.setups if st.name.endswith(SETUP_TAG) for o in st.allOperations):
+        _fit_deburrs(cam, adjusted)
     report = []
     pending = []
     for s in cam.setups:
@@ -8144,6 +8165,124 @@ def generate(args=None):
                       'not_posted': ('operations without a valid toolpath: ' + ', '.join(invalid))
                       if invalid else None,
                       'operations': report}, indent=1))
+
+
+def _fit_deburrs(cam, adjusted, rounds=3):
+    """Drop from each deburr the edges along which the chamfering bit's body
+    would run into stock the earlier cuts leave (check_cam's DB4), and generate
+    it again; list each change under `adjusted`. Fusion keeps the body off the
+    part's model, but not off copper the cuts leave where no end mill reaches,
+    such as a gap narrower than the smallest end mill beside a wall: on the
+    portaPLUTO midplate the body rubbed the copper in a 0.9 mm gap there
+    (Stock+Shoulder in Fusion's simulation). Such an edge keeps its burr."""
+    import runpy, tempfile
+    ck = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check_cam.py'))
+    post = _post(_fetch_community([])['post'])
+    for _ in range(rounds):
+        changed = []
+        swept = []  # the earlier setups' cuts, in the design's frame (as check_cam's)
+        for s in cam.setups:
+            if not s.name.endswith(SETUP_TAG) or                     s.operationType != adsk.cam.OperationTypes.MillingOperation:
+                continue
+            ops = [o for o in s.allOperations if not o.isSuppressed and o.hasToolpath
+                   and o.isToolpathValid]
+            if not ops:
+                continue
+            text = ck['_post_setup'](cam, s, ops, post, tempfile.mkdtemp(prefix='carvera-deburr-'))
+            names = [ck['_norm'](o.name) for o in ops]
+            by_op, i = {}, 0
+            for name, moves in ck['parse_gcode'](text):
+                if i < len(names) and name == names[i]:
+                    by_op[i] = moves
+                    i += 1
+                elif i and (i - 1) in by_op:
+                    by_op[i - 1] += moves
+            to_wcs, tw = ck['_world_to_wcs'](s), ck['_wcs_to_world'](s)
+            top = ck['_mm'](ck['_v'](s.parameters, 'stockZHigh', 0))
+            other = []
+            for ax, ay, az, bx, by, bz, cz, rm in swept:
+                a, b, c = to_wcs(ax, ay, az), to_wcs(bx, by, bz), to_wcs(ax, ay, cz)
+                other.append((a[0], a[1], b[0], b[1], min(a[2], c[2]), max(a[2], c[2]), rm))
+            milled = []
+            redo = []
+            for k, o in enumerate(ops):
+                cuts = [m for m in by_op.get(k, []) if m[0] != 0 and None not in m[1:]]
+                t = ck['_tool'](o)
+                if t['type'] == 'chamfer mill' and o.name.startswith('Deburr') and cuts:
+                    hits = ck['_shoulder_hits'](cuts, dict(t, params=o.parameters), milled,
+                                                top, other)
+                    n = _drop_deburr_edges(o, [tw(x, y, zb) for x, y, zb, _ in hits])
+                    if n:
+                        redo.append(o)
+                        changed.append("%s / %s: %d edge%s left out, where the chamfering bit's "
+                                       'body would run into copper the cuts leave, which '
+                                       'keep%s %s burr%s' % (s.name, o.name, n, '' if n == 1 else 's',
+                                                            's' if n == 1 else '',
+                                                            'its' if n == 1 else 'their',
+                                                            '' if n == 1 else 's'))
+                if t['type'] in ck['MILLING'] and cuts:
+                    milled.append((cuts, t['d'] / 2))
+                if t['type'] in ck['MILLING'] and t['type'] != 'chamfer mill':
+                    for m in cuts:
+                        a = tw.coords(m[1], m[2], max(m[3], m[6]))
+                        b = tw.coords(m[4], m[5], max(m[3], m[6]))
+                        c = tw.coords(m[1], m[2], top)
+                        swept.append(tuple(round(v * 10, 4) for v in a + b + (c[2],)) +
+                                     (t['d'] / 2,))
+            if redo:
+                col = adsk.core.ObjectCollection.create()
+                for o in redo:
+                    col.add(o)
+                _wait(cam.generateToolpath(col), 60)
+        if not changed:
+            return
+        adjusted.extend(changed)
+
+
+def _drop_deburr_edges(op, points):
+    """Leave out of a deburr's chains the edge nearest each of `points`
+    (Point3D, cm), splitting a chain where an edge goes; the number left out."""
+    if not points:
+        return 0
+    mm_ = adsk.core.Application.get().measureManager
+    v = op.parameters.itemByName('contours').value
+    sels = v.getCurveSelections()
+    chains = []
+    for i in range(sels.count):
+        c = sels.item(i)
+        if not c.objectType.endswith('ChainSelection'):
+            return 0  # a kind of selection this does not edit
+        geo = []
+        for e in c.inputGeometry:
+            if all(e.tempId != g.tempId for g in geo):
+                geo.append(e)
+        chains.append((geo, c.isOpen, c.isReverted))
+    edges = [e for geo, _, _ in chains for e in geo]
+    drop = set()
+    for p in points:
+        e = min(edges, key=lambda e: mm_.measureMinimumDistance(p, e).value)
+        drop.add(e.tempId)
+    sels.clear()
+    for geo, is_open, rev in chains:
+        if not is_open and any(e.tempId in drop for e in geo):
+            k = next(j for j, e in enumerate(geo) if e.tempId in drop)
+            geo = geo[k:] + geo[:k]  # a closed chain opens where an edge goes
+        run = []
+        for e in geo + [None]:
+            if e is None or e.tempId in drop:
+                if run:
+                    s = sels.createNewChainSelection()
+                    s.inputGeometry = run
+                    s.isOpen = is_open or bool(drop & {g.tempId for g in geo})
+                    s.isReverted = rev
+                run = []
+            else:
+                run.append(e)
+    if sels.count:
+        v.applyCurveSelections(sels)
+    else:
+        op.isSuppressed = True  # every edge left out: nothing for it to deburr
+    return len(drop)
 
 
 def _drop_empty_ops(cam, adjusted):

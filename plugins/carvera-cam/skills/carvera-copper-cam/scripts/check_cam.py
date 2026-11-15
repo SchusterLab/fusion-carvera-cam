@@ -861,6 +861,70 @@ def _chamfer_cone(t):
     return tip_d / 2, math.tan(taper), t['d'] / 2
 
 
+def _shoulder_hits(cuts, t, milled, top, other):
+    """Where a chamfering bit's body above its cone, 3.175 mm across, runs into
+    stock the earlier operations of the setup have left: [(x, y, body's bottom
+    z, z the stock is cut down to)] in the setup's WCS, mm, along the cuts every
+    0.5 mm. The body's footprint, a little inside its edge, is to be cleared
+    below the body's bottom (_cleared_to)."""
+    tip_r, k_, rad = _chamfer_cone(t)
+    lift = (rad - tip_r) / k_  # from the tip up to where the cone meets the body
+    # the earlier cuts by cells of `cell` mm, so that each point looks only at
+    # those near it: a setup has tens of thousands of moves
+    cell = 2.0
+    grid = {}
+    for g, (moves, rm) in enumerate(milled):
+        for m in moves:
+            for i in range(int(math.floor((min(m[1], m[4]) - rm) / cell)),
+                           int(math.floor((max(m[1], m[4]) + rm) / cell)) + 1):
+                for j in range(int(math.floor((min(m[2], m[5]) - rm) / cell)),
+                               int(math.floor((max(m[2], m[5]) + rm) / cell)) + 1):
+                    grid.setdefault((i, j), {}).setdefault(g, []).append(m)
+    ogrid = {}
+    for q in other:
+        ax, ay, bx, by, lo, hi, rm = q
+        for i in range(int(math.floor((min(ax, bx) - rm) / cell)),
+                       int(math.floor((max(ax, bx) + rm) / cell)) + 1):
+            for j in range(int(math.floor((min(ay, by) - rm) / cell)),
+                           int(math.floor((max(ay, by) + rm) / cell)) + 1):
+                ogrid.setdefault((i, j), []).append(q)
+    hits = []
+    for m in cuts:
+        n = max(1, int(math.hypot(m[4] - m[1], m[5] - m[2]) / 0.5))
+        for i in range(n + 1):
+            u = i / n
+            x, y, z = (m[1] + u * (m[4] - m[1]), m[2] + u * (m[5] - m[2]),
+                       m[3] + u * (m[6] - m[3]))
+            zb = z + lift
+            near, onear = {}, {}
+            for ci in range(int(math.floor((x - rad) / cell)), int(math.floor((x + rad) / cell)) + 1):
+                for cj in range(int(math.floor((y - rad) / cell)),
+                                int(math.floor((y + rad) / cell)) + 1):
+                    for g, ms in grid.get((ci, cj), {}).items():
+                        near.setdefault(g, {}).update((id(q), q) for q in ms)
+                    onear.update((id(q), q) for q in ogrid.get((ci, cj), ()))
+            subset = [(list(v.values()), milled[g][1]) for g, v in near.items()]
+            cleared = _cleared_to(x, y, rad - SHOULDER_CLEAR, top, subset, list(onear.values()))
+            if cleared > zb + UNCUT_TOL:
+                hits.append((x, y, zb, cleared))
+    return hits
+
+
+def _check_shoulder(rep, sn, o, cuts, t, milled, top, other, to_world):
+    """DB4: a chamfering bit's body must not run into stock the earlier
+    operations of the setup have left, such as copper in a gap no end mill
+    reaches, which the part's model does not show (DB3 tests the body against
+    the part). Fusion's simulation flags it as Stock+Shoulder."""
+    hits = _shoulder_hits(cuts, t, milled, top, other)
+    if hits:
+        x, y, zb, cleared = hits[0]
+        w = [round(v * 10, 3) for v in to_world.coords(x, y, zb)]
+        rep.add('DB4', 'error', sn, o.name, "the chamfering bit's body, from Z%.3f up, runs into "
+                'stock cut only down to Z%.3f at X%.3f Y%.3f (X%.3f Y%.3f Z%.3f in the design '
+                'frame), and at %d more points' % (zb, cleared, x, y, w[0], w[1], w[2],
+                                                   len(hits) - 1), at=w)
+
+
 def _seg_dist(px, py, m):
     """Horizontal distance from (px, py) to a move, and the move's Z there."""
     ax, ay, az, bx, by, bz = m[1:]
@@ -1106,6 +1170,8 @@ def _check_gcode(rep, cam, s, ops, tools, sections, deadline, holes=None, swept=
         _check_rapids(rep, sn, o, moves, t, milled, top, box, other, deadline, points)
         if t['type'] == 'chamfer mill':
             chamfers.append((o, dict(t, params=o.parameters), cuts))
+            _check_shoulder(rep, sn, o, cuts, dict(t, params=o.parameters), milled_before, top,
+                            other, to_world)
         if t['type'] == 'drill':
             holes += _drilled(moves, t, to_world, top, sn)
             points += _drill_points(moves, t)
