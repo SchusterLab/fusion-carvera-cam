@@ -864,6 +864,11 @@ def analyze_body(body, design=None, threads=None):
                 through = [_zrange(w)[0] <= zbot + EPS for w in walls]
                 if all(through) and not _loop_clear(body, loop, zbot, z):
                     through = through[:-1] + [False]  # something stands in the opening
+                elif not all(through) and _loop_clear(body, loop, zbot, z):
+                    # walls that stop at a pocket floor on the far side, with the
+                    # opening empty all the way through: a window all the same,
+                    # whose contour runs on through the pocket below
+                    through = [True] * len(walls)
                 if any(through) and not all(through):
                     lb = loop.boundingBox
                     partial.append([mm((lb.minPoint.x + lb.maxPoint.x) / 2),
@@ -893,6 +898,8 @@ def analyze_body(body, design=None, threads=None):
             through = [_zrange(w)[1] >= ztop - EPS for w in walls]
             if all(through) and not _loop_clear(body, loop, f.pointOnFace.z, ztop):
                 through = through[:-1] + [False]  # something stands in the opening
+            elif not all(through) and _loop_clear(body, loop, zbot, ztop):
+                through = [True] * len(walls)  # as above, seen from below
             if any(through) and not all(through):
                 lb = loop.boundingBox
                 partial.append([mm((lb.minPoint.x + lb.maxPoint.x) / 2),
