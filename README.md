@@ -26,12 +26,14 @@ The skill drives Fusion through the Fusion MCP server, so Claude Code needs that
 
 Ask Claude Code, for example, "Generate Carvera toolpaths for `my-part` in copper, from a 2-inch bar 0.25 inch thick".
 The skill opens the part, reports the features it recognized, asks whether the stock has the part's own size and thickness and, if not, its dimensions, tells you the machining strategy that follows, confirms any tapped holes with you, builds the setups and generates the toolpaths.
-It programs the whole part two ways: by its script, and by following written recipes step by step, with smaller functions of the same script, in a throwaway copy of the part.
-It checks the toolpaths two ways too, with its checker and by reading the G-code, compares the results, and tells you how they compared; where one way falls short, it fixes the skill and offers the fix to this repository as a pull request, once you agree.
-It writes the G-code (`.cnc` files) again whenever the toolpaths change, and does not save the document unless you ask.
+It then checks the toolpaths three ways: with its rule-based checker, by reading the G-code and screenshots, and by Fusion's own simulation, whose leftover stock it compares with the part.
+Where a check finds a problem, it fixes the skill and offers the fix to this repository as a pull request, once you agree.
+Once every toolpath is valid, it writes the G-code to Fusion's `NC Programs` folder, as `.cnc` files named with your initials, such as `YS_my-part_top.cnc`.
+It writes them again whenever the toolpaths change, and it does not save the document unless you ask.
 
-Before a part that needs flipping, it can square sawn stock first: ask, for example, "Square the corners of 202 ± 1 × 155 ± 1 × 15.9 mm stock to 200 × 152 mm".
-It writes a one-setup program that cuts the stock's corners square and to size, so that after flipping the stock you can indicate to them.
+When a part needs flipping and the stock is sawn, the skill suggests squaring the stock first, so that you can indicate to its corners after the flip.
+You can also ask for it directly, for example "Square the corners of 202 ± 1 × 155 ± 1 × 15.9 mm stock to 200 × 152 mm".
+It asks which edges the vise clamps, then writes a one-setup program that cuts the four corners square and to size and leaves the clamped edges' middles as sawn.
 
 To check toolpaths you already have, open the part and ask, for example, "Check the Carvera toolpaths in `my-part`".
 The skill lists every finding with its rule, from out-of-date toolpaths and cuts below the stock to feeds above the lab's, and `references/rules.md` explains each rule.
@@ -44,7 +46,6 @@ The skill lists every finding with its rule, from out-of-date toolpaths and cuts
 | `.../references/conventions.md` | the lab's CAM conventions the generator applies |
 | `.../references/rules.md` | the rules the toolpath check applies, with their thresholds and evidence |
 | `.../references/threads.toml` | how the lab pre-drills and thread-mills M2 to M4 tapped holes |
-| `.../references/recipes/` | the written method for programming the whole part (`part.md`), with its recipes for pockets open to the side and inside corners |
 | `.../references/review.md` | how to judge toolpaths by reading their G-code and screenshots, the written counterpart of the check |
 | `.../references/simulation.md` | how to check toolpaths by Fusion's simulation: the issues it flags, and the stock it leaves against the part |
 | `.../assets/carvera-tools.json` | the tool library: Makera's end mills, thread mills and chamfering bit, and McMaster-Carr's drills |
@@ -54,6 +55,7 @@ The skill lists every finding with its rule, from out-of-date toolpaths and cuts
 | `.../scripts/sim_check.py` | starts and stops Fusion's simulation of a setup, writes the part as an STL, and compares the simulated stock with it (the comparison runs with plain Python too) |
 | `.../scripts/sim_ui.ps1` | drives the open simulation on Windows: reads its Issues panel and saves its stock as an STL |
 | `.../scripts/tool_library.py` | builds the tool library from Makera's tool files and McMaster-Carr's table, with the presets; run with plain Python |
+| `.../scripts/fusion_restart.ps1` | tells whether Fusion is busy, hung or crashed, and restarts it without the crash-recovery window that blocks every call |
 | `.../scripts/dump_cam.py` | dumps a project's existing CAM setups to JSON, for re-learning the conventions |
 | `.../scripts/make_test_part.py` | builds test parts, one with one of each feature, one with pockets open to the side and one with a floor open on every side round islands, for testing changes |
 
