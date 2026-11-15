@@ -13365,6 +13365,109 @@
   },
   {
    "BMC": "carbide",
+   "GRADE": "Mill Generic",
+   "description": "Spiral O Metal 6*17mm DLC",
+   "expressions": {
+    "tool_bodyLength": "max(tool_shoulderLength, (tool_overallLength - tool_holderGaugeLength -12.5 ))"
+   },
+   "geometry": {
+    "CSP": false,
+    "DC": 6,
+    "HAND": true,
+    "LB": 31,
+    "LCF": 17,
+    "NOF": 1,
+    "OAL": 50,
+    "SFDM": 6,
+    "assemblyGaugeLength": 37.5,
+    "shoulder-diameter": 6,
+    "shoulder-length": 17
+   },
+   "guid": "9ddfed15-b8a4-4b0c-aaf4-5f1574272850",
+   "holder": {
+    "description": "Carvera ToolHolder",
+    "gaugeLength": 6.5,
+    "guid": "",
+    "product-id": "",
+    "product-link": "",
+    "segments": [
+     {
+      "height": 6.5,
+      "lower-diameter": 7.5,
+      "upper-diameter": 7.5
+     },
+     {
+      "height": 0.5,
+      "lower-diameter": 9,
+      "upper-diameter": 10
+     },
+     {
+      "height": 0.01,
+      "lower-diameter": 16.6,
+      "upper-diameter": 16.6
+     }
+    ],
+    "type": "holder",
+    "unit": "millimeters",
+    "vendor": "Makera"
+   },
+   "post-process": {
+    "break-control": false,
+    "comment": "",
+    "diameter-offset": 1,
+    "length-offset": 1,
+    "live": true,
+    "manual-tool-change": false,
+    "number": 0,
+    "turret": 0
+   },
+   "product-id": "",
+   "product-link": "https://global.makera.com/products/spiral-o-single-flute-bit-for-metal-6mm-shank",
+   "start-values": {
+    "presets": [
+     {
+      "description": "carvera-cam's settings for C10100 copper, half hard (H02); aluminum 6063-T5 runs the same programs at 200% feed and spindle override.",
+      "expressions": {
+       "tool_coolant": "'disabled'",
+       "tool_feedCutting": "200 mmpm",
+       "tool_feedPlunge": "50 mmpm",
+       "tool_feedRamp": "300 mmpm",
+       "tool_rampAngle": "1.2 degrees",
+       "tool_spindleSpeed": "6000 rpm",
+       "tool_stepdown": "0.3 mm"
+      },
+      "f_n": 0.03333333333333333,
+      "f_z": 0.03333333333333333,
+      "guid": "eda25f3e-8920-52f2-939e-c33d5f2d8252",
+      "material": {
+       "category": "all",
+       "query": "",
+       "use-hardness": false
+      },
+      "n": 6000,
+      "n_ramp": 6000,
+      "name": "Copper",
+      "ramp-angle": 1.2,
+      "stepdown": 0.3,
+      "tool-coolant": "disabled",
+      "use-stepdown": true,
+      "use-stepover": false,
+      "v_c": 113.09733552923255,
+      "v_f": 200,
+      "v_f_leadIn": 200,
+      "v_f_leadOut": 200,
+      "v_f_plunge": 50,
+      "v_f_ramp": 300,
+      "v_f_transition": 200
+     }
+    ]
+   },
+   "type": "flat end mill",
+   "unit": "millimeters",
+   "vendor": "Makera"
+  },
+  {
+   "BMC": "carbide",
    "description": "Carvera M2 Threadmill",
    "expressions": {
     "tool_bodyLength": "max(tool_shoulderLength, (tool_overallLength - tool_holderGaugeLength -12.5 ))",

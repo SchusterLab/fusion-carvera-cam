@@ -233,9 +233,10 @@ def _check_op(rep, s, o, t, earlier, lab, threaded=frozenset()):
         if multi is False and not rest:
             # a contour may finish what a pocket roughed (a window's walls)
             kinds = (strat, 'pocket2d') if strat == 'contour2d' else (strat,)
-            twin = [e for e in earlier if e['strategy'] in kinds and e['multi']
-                    and abs(e['d'] - d) < 1e-3]
-            if not twin:
+            twin = [e for e in earlier if e['strategy'] in kinds
+                    and (e['multi'] or e.get('side')) and abs(e['d'] - d) < 1e-3]
+            side = _side_milling(p, strat, d)
+            if not twin and not side:
                 rep.add('D4', 'warning', sn, on, 'single full-depth pass, with no multi-depth '
                         'roughing by a %.3g mm tool before it in this setup: it may cut solid '
                         'stock at full depth' % d, limit_mm=limit)
@@ -320,7 +321,7 @@ def _check_op(rep, s, o, t, earlier, lab, threaded=frozenset()):
     # the same kind by an end mill of the same size (as in D4); only the 3.175 mm
     # end mill takes a finishing pass
     if strat in ('pocket2d', 'contour2d') and milling and t['type'] != 'chamfer mill' \
-            and multi is False and not rest and d >= 3.175 - 1e-3:
+            and multi is False and not rest and abs(d - 3.175) < 1e-3:
         rough = [e for e in earlier if e['strategy'] == strat and e['multi']
                  and abs(e['d'] - d) < 1e-3]
         if any(e['number'] == t['number'] for e in rough):
@@ -330,6 +331,14 @@ def _check_op(rep, s, o, t, earlier, lab, threaded=frozenset()):
 
 
 # ------------------------------------------------------------- the G-code
+
+def _side_milling(p, strat, d):
+    """A side-milling contour (rule D4): full-depth passes from the outside in,
+    no farther apart than D1's stepdown."""
+    limit = STEPDOWN_LARGE if d >= 3 - 1e-6 else min(STEPDOWN_SMALL, 0.2 * d)
+    return bool(strat == 'contour2d' and _v(p, 'doMultipleFinishingPasses', False)
+                and (_mm(_v(p, 'finishingStepover')) or 1e9) <= limit + 1e-6)
+
 
 ARC_SAG = 0.002  # mm: how far the straight moves of an arc may run inside it
 _WORD = re.compile(r'([A-Z])\s*([-+]?\d*\.?\d+)')
@@ -1624,6 +1633,7 @@ def check(args=None):
             _check_op(rep, s, o, t, earlier, lab, threaded)
             earlier.append({'strategy': o.strategy, 'type': t['type'], 'd': t['d'] or 0,
                             'multi': bool(_v(o.parameters, 'doMultipleDepths')),
+                            'side': _side_milling(o.parameters, o.strategy, t['d'] or 0),
                             'number': t['number']})
         # N4: the document's NC programs hold some of this setup's operations
         # but leave one out, so the machine never cuts it

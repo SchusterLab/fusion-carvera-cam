@@ -18,7 +18,7 @@ In Claude Code:
 
 The skill drives Fusion through the Fusion MCP server, so Claude Code needs that server connected, and Fusion must be running and signed in.
 
-- **Tools** come with the skill, in `assets/carvera-tools.json`: only the tools it assigns, to buy from Makera and McMaster-Carr. From Makera: the Spiral O Metal end mills of 1 to 3.175 mm, the M2 to M4 thread mills and the 1/8″ chamfering bit. From McMaster-Carr: all 122 uncoated [expanded-shank carbide drills](https://www.mcmaster.com/products/drill-bits/expanded-shank-carbide-drill-bits~~/), 0.152 to 3.175 mm. Each has a `Copper` feed preset.
+- **Tools** come with the skill, in `assets/carvera-tools.json`: only the tools it assigns, to buy from Makera and McMaster-Carr. From Makera: the Spiral O Metal end mills of 1 to 3.175 mm and the 6 × 17 mm one, the M2 to M4 thread mills and the 1/8″ chamfering bit. From McMaster-Carr: all 122 uncoated [expanded-shank carbide drills](https://www.mcmaster.com/products/drill-bits/expanded-shank-carbide-drill-bits~~/), 0.152 to 3.175 mm. Each has a `Copper` feed preset.
 - **The machine and post processor** are the latest Carvera 3-axis machine and `Carvera.cps` in the [Carvera Community profiles](https://github.com/Carvera-Community/Carvera_Community_Profiles/tree/main/CAM_Post_Processors/Fusion360-profiles), which the skill downloads. The first build uploads the machine's 3D model to a Fusion project named `carvera-cam` in your hub, so that simulation shows the machine.
 - **The fixture plate and vise** are Saunders Machine Works' published models of the Carvera fixture plate, the Gen3 hobby mod vise and its smooth insert bars, which the skill downloads from saundersmachineworks.com and assembles as the lab mounts them.
 
@@ -28,7 +28,10 @@ Ask Claude Code, for example, "Generate Carvera toolpaths for `my-part` in coppe
 The skill opens the part, reports the features it recognized, asks whether the stock has the part's own size and thickness and, if not, its dimensions, tells you the machining strategy that follows, confirms any tapped holes with you, builds the setups and generates the toolpaths.
 It programs the whole part two ways: by its script, and by following written recipes step by step, with smaller functions of the same script, in a throwaway copy of the part.
 It checks the toolpaths two ways too, with its checker and by reading the G-code, compares the results, and tells you how they compared; where one way falls short, it fixes the skill and offers the fix to this repository as a pull request, once you agree.
-It does not save the document or write G-code unless you ask.
+It writes the G-code (`.cnc` files) again whenever the toolpaths change, and does not save the document unless you ask.
+
+Before a part that needs flipping, it can square sawn stock first: ask, for example, "Square the corners of 202 ± 1 × 155 ± 1 × 15.9 mm stock to 200 × 152 mm".
+It writes a one-setup program that cuts the stock's corners square and to size, so that after flipping the stock you can indicate to them.
 
 To check toolpaths you already have, open the part and ask, for example, "Check the Carvera toolpaths in `my-part`".
 The skill lists every finding with its rule, from out-of-date toolpaths and cuts below the stock to feeds above the lab's, and `references/rules.md` explains each rule.
@@ -46,7 +49,7 @@ The skill lists every finding with its rule, from out-of-date toolpaths and cuts
 | `.../references/simulation.md` | how to check toolpaths by Fusion's simulation: the issues it flags, and the stock it leaves against the part |
 | `.../assets/carvera-tools.json` | the tool library: Makera's end mills, thread mills and chamfering bit, and McMaster-Carr's drills |
 | `.../assets/mcmaster-expanded-shank-carbide-drills.csv` | McMaster-Carr's table of expanded-shank carbide drills, which the library's drills are made from |
-| `.../scripts/carvera_cam.py` | the generator, run inside Fusion's Python: `analyze`, `build`, `generate`, and the primitives the recipes use |
+| `.../scripts/carvera_cam.py` | the generator, run inside Fusion's Python: `analyze`, `build`, `generate`, and `square`, which squares sawn stock |
 | `.../scripts/check_cam.py` | the toolpath check, run inside Fusion's Python: `check`, and `summary`, for comparing two builds |
 | `.../scripts/sim_check.py` | starts and stops Fusion's simulation of a setup, writes the part as an STL, and compares the simulated stock with it (the comparison runs with plain Python too) |
 | `.../scripts/sim_ui.ps1` | drives the open simulation on Windows: reads its Issues panel and saves its stock as an STL |

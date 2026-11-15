@@ -104,7 +104,7 @@ Toolpaths made to collide on purpose, on the 30 × 20 × 4 mm test part, show wh
 It reports the cutter in the insert on a jaw's face or in the fixture plate beside the vise (`Fixture+Cutter`), the holder and the spindle head beside a jaw on a deep plunge (`Fixture+Holder`, `Fixture+Z`), and the cutter in the raised end of the bed, past the plate (`Y+Cutter`).
 With the tool past the bed's edge along the machine's Y axis, where the tool itself meets nothing, it reports `Fixture+Base`, most likely the fixture plate, which the bed carries, running into the frame.
 It does not check the machine's travel: the machine model sets no limits on its axes, and a toolpath 600 mm from the part, far beyond the Carvera's travel, raised no issue.
-Nor does it check the stock against the vise: stock 250 mm across a vise that opens to about 185 mm simulated without an issue, so only `build`'s warning catches that stock.
+Nor does it check the stock against the vise: stock 250 mm across, wider than the vise's 210 mm opening, simulated without an issue, so only `build`'s warning catches that stock.
 
 ## Comparing with the other checks
 

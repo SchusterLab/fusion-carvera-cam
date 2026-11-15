@@ -9,7 +9,7 @@ They come from the lab's own Fusion setups (about 40 setups and 530 operations i
 |---|---|---|
 | Machine | Makera Carvera 3-axis Community Version, latest | [Carvera Community profiles](https://github.com/Carvera-Community/Carvera_Community_Profiles/tree/main/CAM_Post_Processors/Fusion360-profiles), `main` branch |
 | Post processor | Makera Carvera Community Post (`Carvera.cps`), latest | the same folder |
-| Tools | 132 tools to buy from Makera and McMaster-Carr | [`assets/carvera-tools.json`](../assets/carvera-tools.json), which `scripts/tool_library.py` builds from Makera's [tool files](https://github.com/Carvera-Community/Carvera_Community_Profiles/tree/main/CAM_Post_Processors/Fusion360-profiles/Tool%20Files) and McMaster-Carr's table of [expanded-shank carbide drill bits](https://www.mcmaster.com/products/drill-bits/expanded-shank-carbide-drill-bits~~/) (copied to [`assets/mcmaster-expanded-shank-carbide-drills.csv`](../assets/mcmaster-expanded-shank-carbide-drills.csv)) |
+| Tools | 133 tools to buy from Makera and McMaster-Carr | [`assets/carvera-tools.json`](../assets/carvera-tools.json), which `scripts/tool_library.py` builds from Makera's [tool files](https://github.com/Carvera-Community/Carvera_Community_Profiles/tree/main/CAM_Post_Processors/Fusion360-profiles/Tool%20Files) and McMaster-Carr's table of [expanded-shank carbide drill bits](https://www.mcmaster.com/products/drill-bits/expanded-shank-carbide-drill-bits~~/) (copied to [`assets/mcmaster-expanded-shank-carbide-drills.csv`](../assets/mcmaster-expanded-shank-carbide-drills.csv)) |
 
 `build` downloads the machine and post again whenever they change upstream, and keeps them in `%LOCALAPPDATA%\carvera-cam\community`; without network it uses the copies there.
 The community machine's 3D model links to a file in its author's Fusion account, which no one else can open, so `build` uploads the machine's `.f3d` once per upstream version to a Fusion project named `carvera-cam` in the user's hub and links the machine to that copy.
@@ -25,7 +25,7 @@ The library holds only the tools `build` assigns, so a user can buy them all:
 
 | Tools | Source | Copper |
 |---|---|---|
-| Spiral O Metal end mills of 1, 1.5, 2, 2.5 and 3.175 mm | Makera | 6000 rpm, 200 mm/min, plunge 200 mm/min; stepdown 0.3 mm and ramp 300 mm/min for the 3.175 mm end mill, 0.2 mm and 200 mm/min for the smaller ones |
+| Spiral O Metal end mills of 1, 1.5, 2, 2.5 and 3.175 mm, and the 6 × 17 mm one (DLC-coated, 6 mm shank) | Makera | 6000 rpm, 200 mm/min, plunge 200 mm/min (50 mm/min for the 6 mm end mill); stepdown 0.3 mm and ramp 300 mm/min for the 3.175 mm and 6 mm end mills, 0.2 mm and 200 mm/min for the smaller ones |
 | Carvera thread mills, M2, M2.5, M3 and M4 | Makera | 10000 rpm and 0.1 mm stepover; the rest is Makera's own copper preset: M2 100, M2.5 150, M3 and M4 200 mm/min, stepping down one pitch |
 | Chamfering bit, 1/8″ shank | Makera | 6000 rpm, 200 mm/min, 0.1 mm steps |
 | 122 uncoated expanded-shank carbide drills, 0.152 to 3.175 mm (part numbers 2841A…) | McMaster-Carr | 10000 rpm, plunge 50 mm/min, retract 500 mm/min |
@@ -45,7 +45,9 @@ It stops with an error if a tool it picks is no longer in Makera's files.
 ## Tool slots
 
 The Carvera's automatic tool changer holds six tools.
-T1, T2 and T3 are always the same three tools; every other tool takes the next slot in the order the programs first use it, the top program's operations first, then the bottom's.
+T1, T2 and T3 are always the same three tools, and keep their numbers in a program that leaves one of them out.
+Every other tool takes the next slot from T4 on, in the order the programs first use it, the top program's operations first, then the bottom's.
+So a program never calls another tool by one of those three numbers, which the operator may keep loaded.
 
 | Slot | Tool | Copper preset |
 |---|---|---|
@@ -56,6 +58,7 @@ T1, T2 and T3 are always the same three tools; every other tool takes the next s
 | | other drills: tap drills and plain holes (0.152–3.175 mm) | as T1 |
 | | Carvera thread mills, M2 to M4 | 10000 rpm; M2 100 mm/min, M2.5 150 mm/min, M3 and M4 200 mm/min |
 | | chamfering bit, 1/8″ shank | 6000 rpm, 200 mm/min |
+| | Spiral O Metal 6 × 17 mm, for end cuts deeper than T2 reaches | as T2, but plunge 50 mm/min |
 
 With the lab's operation order (see below), that usually puts the small end mills first, then the drills, the thread mills and the chamfering bit. A drill that pre-drills a hole a small end mill bores (step 3), or drills a hole that opens in a pocket floor (step 5), runs earlier and so takes its slot ahead of the small end mills.
 
@@ -67,6 +70,8 @@ The stock sets the machining strategy (`_strategy` in `carvera_cam.py`):
 
 - **Window machining.** Stock larger than the part in both X and Y, by at least 6.175 mm on every side (`MIN_FRAME`, 3 mm of stock outside the 3.175 mm outline cut, which holds the part through its tabs and takes the vise's grip): an outline cut round the part leaves four tabs holding it, and a last program cuts them (see "Holding tabs").
 - **Held by its sides.** Stock of the part's size along one side and longer along the other, for a part longer than the jaws' insert bars (95.5 mm, `FX_JAW_WIDTH`): the jaws grip the two fitting sides of the part itself, and the top setup first cuts the part's ends free through the whole stock ("Ends", a 2D contour along the outline between the gripped sides, run on straight past them 1 mm beyond the tool's edge, so it plunges and leaves in the air), then the rest. The jaws close along the setups' X axis, the design's Y, so stock that fits along the design's X has the part turned a quarter about Z (`_quarter_turn`), like the turned-over copy (`carvera-cam part`). The sides must be straight over the jaws' width. There are no tabs, no outline cut and no entry hole: the facing enters at the middle of a part's end, in the end cut's groove.
+  The end cut goes 0.5 mm past the stock's bottom. T2 cuts it where its 12 mm flute reaches that deep, and Makera's 6 × 17 mm Spiral O metal end mill where it does not, up to 16.5 mm of stock; `build` refuses thicker stock. The 6 mm end mill finishes the walls itself, in the same operation: Fusion's "Repeat Finishing Pass" (`nullPass`) runs its last pass along the walls a second time. Only the 3.175 mm end mill finishes with a second tool of its own, T3.
+  Each run of the end cut starts and ends outside the stock, its tool's edge 1 mm clear of the stock's side, plus the stock's tolerance (stock `tol`). It enters and leaves straight out, square to the gripped side, which keeps the tool away from the jaws. An outline that leaves the side round an arc centred outside the stock, such as the step of squared stock, first runs on round that arc's circle, outside the stock, to where the circle is square to the side. Without that, the run-on would meet the arc turning towards the tool, and the tool would not reach the start of the arc.
 - **Stock of the part's size.** Stock of the part's own X and Y size (within 0.01 mm) has no outline cut and no tabs, and the vise grips the part itself; the part's outline must be that rectangle. The facing enters beside the part, one tool radius out from the middle of its longest edge along Y, away from the jaws, where there is no stock to drill.
 - **Two setups or one.** Two when the bottom face has features (a pocket floor facing down, or a hole open only at the bottom) or there is stock below the part to face off; else one, the top setup, with the part on the stock's bottom. Through holes and windows are cut from the top either way. With one setup the bottom face is not faced or deburred. `sides` overrides the choice.
 
@@ -146,7 +151,7 @@ A face, an end cut and the chamfering bit's operations keep their places among a
 While an operation for the tool in the spindle can run, the next one does; which tool comes next is searched for every way, for the fewest changes in all.
 
 The bottom setup repeats steps 2–11 for the bottom-side features, with no corner chains, and with no main entry hole of its own when the top setup's goes through the stock; its outline stops at the bottom of the tab band.
-With stock of the part's size, or stock that holds the part by its sides, there is no main entry hole, outline, tab entry hole or outline between tabs, in either setup. A part held by its sides gets the end cut, rough, as the top setup's first operation, and its finishing pass with the other T3 passes.
+With stock of the part's size, or stock that holds the part by its sides, there is no main entry hole, outline, tab entry hole or outline between tabs, in either setup. A part held by its sides gets the end cut, rough, as the top setup's first operation, and its finishing pass with the other T3 passes; an end cut by the 6 mm end mill repeats its last pass instead, within the one operation.
 
 A drill only cuts what the end mill cannot cut first: the main entry hole is drilled from the stock top because the first end mill cut enters through it, and every other hole waits until the end mill has cleared the stock above it.
 This saves wear on the drills.
@@ -162,6 +167,33 @@ Every top and bottom height is taken from geometry, not computed from the stock 
 An offset from that geometry is one of the lab's fixed numbers: the 0.2 mm the rough face leaves, the 0.5 mm a drill or cut goes past a face it breaks through, or a thread's offset from threads.toml.
 Two offsets are worked out from the drill instead: a pocket entry hole goes below its floor by the depth of T1's cone the end mill needs (0.37 mm), and a counterbore's pre-drill goes below the counterbore's floor until its cone meets the lower hole's edge (see the Drill row of "Operation parameters").
 The one exception to both is a cut deeper than T1 reaches, which goes down in stages; the stage depths come from the drill's reach and have no geometry.
+
+## Squaring the stock
+
+Sawn stock has rough, out-of-square sides, so after flipping it the operator has no edge to indicate to.
+`square` cuts the stock's four corners square and to size first, in one setup, as the lab does by hand (`150x150x6.23mm` in project `2026-01-06_smpm-sample-package-6port`).
+The squared stock is then held, flipped and indicated by those corners for the part's own programs.
+
+The vise clamps the two short edges or the two long ones, as the user chooses (`clamp`); the other two edges are the ends.
+The end cut machines the two ends to size along their whole length, round the corners, and onto the gripped sides for 10 mm from each corner (`SQUARE_NOTCH`), where it cuts them to size too.
+The middle of each gripped side stays as sawn, for the jaws, and must be longer than the jaws are wide.
+From the cut stretch the side steps out to the raw side round a concave arc 0.5 mm larger than the end mill's radius, so that the end mill cuts all of it.
+The corners' upright edges get 0.5 mm chamfers, as in the lab's design.
+
+`square` models this as a body, at the stock's nominal size where it stays raw, and builds it as stock held by its sides, so the end cut, the vise check and the end mill's choice are those of "Setups".
+Every side must lose some copper even when the stock is as small as its tolerance allows, so the squared size must be under the stock's nominal size less its tolerance.
+The end cut side-mills: it cuts the whole depth in each pass, outermost first, the passes 0.3 mm apart (`SIDE_STEPOVER`), as many as the most copper a side may lose, with the stock as large as its tolerance allows.
+Each pass plunges at its start, at the 6 mm end mill's plunge feed, instead of running in from beside the stock and entering it sideways at the cutting feed at full depth.
+That plunge feed is 50 mm/min, 0.0083 mm per revolution at 6000 rpm, which is the chip load of Makera's own copper preset for the bit (100 mm/min at 12000 rpm).
+It starts where the step's arc, run on round its circle, is square to the clamped edge, outside the part and clear of the jaws.
+The outer passes plunge in the air; each later one plunges into the 0.3 mm strip the pass before it left, or 0.5 mm at the step's arc, which rule E4 reports.
+Stepping down from the top instead wears the end mill only near its tip, and takes several times as long: 145 min against 18 min for 202 × 155 × 15.9 mm stock, both without the repeated finishing pass.
+A side may lose at most the end mill's width, since the cut has stock on one side only.
+The edges are not deburred unless `chamfer` is set, since the lab's own squaring has no deburr; rule DB1 then reports them.
+
+The program assumes the stock's nominal size, centred on the part along the jaws.
+On the machine, place the origin along the jaws half the stock's nominal length from the middle of its measured length, not on its end, so that each end loses the same copper.
+Across the jaws the stock lies against the fixed jaw, and its front side, wherever its tolerance puts it, still loses copper.
 
 ## Entry holes
 
@@ -236,10 +268,13 @@ The generator reads it on every build, so a change there changes the next build.
 
 ## NC programs
 
-Each part gets one program per setup, plus one for the tabs in window machining, all posted with the Carvera Community post:
+Each part gets one program per setup, plus one for the tabs in window machining, all posted with the Carvera Community post as `.cnc` files.
+Each program's name, and its file's, starts with the initials or name of the person it is for (`<user>`), so that the operator can tell whose files are on the machine.
+`build` takes them from `user`, or else makes them from the Fusion account's name.
+`generate` posts every program again once all toolpaths are valid, so the files on disk always match the toolpaths.
 
 | Program | Contents |
 |---|---|
-| `<part>_top` | the top setup, except the tab cut with one setup |
-| `<part>_bottom` | the bottom setup, if any, except the tab cut |
-| `<part>_tabs` | the tab cut only, from the last setup; window machining only. Before running it, the operator hot-glues the part to the stock round it, so the freed part stays put |
+| `<user>_<part>_top` | the top setup, except the tab cut with one setup |
+| `<user>_<part>_bottom` | the bottom setup, if any, except the tab cut |
+| `<user>_<part>_tabs` | the tab cut only, from the last setup; window machining only. Before running it, the operator hot-glues the part to the stock round it, so the freed part stays put |

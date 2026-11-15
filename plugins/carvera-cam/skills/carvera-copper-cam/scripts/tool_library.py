@@ -40,7 +40,8 @@ PRESET_NOTE = ('carvera-cam\'s settings for C10100 copper, half hard (H02); alum
 # thread mills (references/threads.toml) and chamfering bit (CHAMFER).
 MAKERA_PICKS = {
     'Makera O Flute Bits': ('Spiral O Metal 1*3mm', 'Spiral O Metal 1.5*6mm', 'Spiral O Metal 2*8mm',
-                            'Spiral O Metal 2.5*12mm', 'Spiral O Metal 3.175*12mm'),
+                            'Spiral O Metal 2.5*12mm', 'Spiral O Metal 3.175*12mm',
+                            'Spiral O Metal 6*17mm DLC'),
     'Makera Thread Mills': ('Carvera M2 Threadmill', 'Carvera M2.5 Threadmill',
                             'Carvera M3 Threadmill', 'Carvera M4 Threadmill'),
     'Makera Other Tools': ('Chamfering Bit - 1/8″ Shank',),
@@ -52,8 +53,10 @@ def copper_values(tool, makera_copper):
     """The skill's Copper settings for a tool of this kind and size.
 
     Spiral O end mills run at 6000 rpm and 200 mm/min with 200 mm/min plunge,
-    stepping down 0.3 mm (ramp 300 mm/min) for the 3.175 mm one and
-    0.2 mm (ramp 200 mm/min) for the smaller ones; drills at 10000 rpm, plunge 50 mm/min,
+    stepping down 0.3 mm (ramp 300 mm/min) for the 3.175 mm and 6 mm ones and
+    0.2 mm (ramp 200 mm/min) for the smaller ones; the 6 mm one, which plunges
+    into the stock's edge (conventions.md, "Squaring the stock"), plunges at 50 mm/min,
+    Makera's own copper chip load per revolution for it at 6000 rpm; drills at 10000 rpm, plunge 50 mm/min,
     retract 500 mm/min; thread mills at 10000 rpm and 0.1 mm stepover, with
     the rest of Makera's own Copper preset (feed M2 100, M2.5 150, M3 and
     M4 200 mm/min; stepdown the thread's pitch); the chamfering
@@ -62,8 +65,9 @@ def copper_values(tool, makera_copper):
     kind = tool['type']
     d = tool['geometry']['DC']
     if kind == 'flat end mill':
-        big = tool['description'] == 'Spiral O Metal 3.175*12mm'
-        return {'n': 6000, 'v_f': 200, 'v_f_plunge': 200, 'v_f_ramp': 300 if big else 200,
+        big = d >= 3.175
+        return {'n': 6000, 'v_f': 200, 'v_f_plunge': 50 if d > 3.175 + 1e-6 else 200,
+                'v_f_ramp': 300 if big else 200,
                 'stepdown': 0.3 if big else 0.2, 'ramp-angle': 1.2}
     if kind == 'drill':
         return {'n': 10000, 'v_f_plunge': 50, 'v_f_retract': 500}

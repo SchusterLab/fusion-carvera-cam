@@ -1,12 +1,12 @@
 ---
 name: carvera-copper-cam
-description: Generate CAM toolpaths in Autodesk Fusion for machining a copper part on SchusterLab's Makera Carvera, following the lab's conventions (Makera and McMaster-Carr tools with the "Copper" preset, the Carvera Community machine and post, a top setup and, when the part needs it, a flipped bottom setup, pre-drilled entry holes, and, when the stock is larger than the part, four holding tabs cut by a separate program), and check existing Carvera toolpaths for crash, spindle-stall and tool-wear risks against the lab's rules and by Fusion's simulation, comparing the simulated stock with the part. Use when the user asks to program, CAM, toolpath or machine a part on the Carvera or Makera, in copper or aluminum, or to check, review or verify Carvera toolpaths. Needs the Fusion MCP server.
+description: Generate CAM toolpaths in Autodesk Fusion for machining a copper part on SchusterLab's Makera Carvera, following the lab's conventions (Makera and McMaster-Carr tools with the "Copper" preset, the Carvera Community machine and post, a top setup and, when the part needs it, a flipped bottom setup, pre-drilled entry holes, and, when the stock is larger than the part, four holding tabs cut by a separate program), square the corners of sawn stock so that it can be indicated after flipping, and check existing Carvera toolpaths for crash, spindle-stall and tool-wear risks against the lab's rules and by Fusion's simulation, comparing the simulated stock with the part. Use when the user asks to program, CAM, toolpath or machine a part on the Carvera or Makera, in copper or aluminum, to square stock, or to check, review or verify Carvera toolpaths. Needs the Fusion MCP server.
 ---
 
 # Carvera copper toolpaths
 
 This skill turns a Fusion design of a 2.5-axis part into a ready-to-post Carvera program, in the lab's style.
-It makes one setup or two (the top, then the part flipped), every operation with tools from Makera and McMaster-Carr and the lab's feeds, and one NC program per setup, `<part>_top` and `<part>_bottom`, plus `<part>_tabs` when the part is cut out of larger stock.
+It makes one setup or two (the top, then the part flipped), every operation with tools from Makera and McMaster-Carr and the lab's feeds, and one NC program per setup, `<user>_<part>_top` and `<user>_<part>_bottom`, plus `<user>_<part>_tabs` when the part is cut out of larger stock, where `<user>` is the initials or name of the person the programs are for.
 How it machines the part depends on the stock (see "Machining strategy").
 The same programs machine aluminum: run them with the Carvera's feed and spindle overrides at 200%.
 It also checks existing toolpaths, the lab's own as well as those it generates, against the lab's rules for avoiding crashes, spindle stalls and tool wear (see "Checking existing toolpaths").
@@ -48,6 +48,7 @@ The stock decides how the part is machined, and `build` works it out from the st
 | `analyze(args)` | Recognizes the part's holes, tapped holes, pocket floors, through windows and faces, and prints them as JSON. Changes nothing. |
 | `build(args)` | Deletes what an earlier build made (setups ending in `(carvera-cam)`, and the `carvera-cam` sketches and planes), then creates the setups, tools, operations and NC programs. It orders each setup's operations for the fewest tool changes, keeping each one after those it depends on (conventions.md, "Run order"). Does not compute toolpaths. |
 | `generate(args)` | Computes the toolpaths within a time budget and reports each operation's errors, warnings and machining time. |
+| `square(args)` | Models sawn stock with its corners cut square and to size, in a new document, and builds the program that cuts them (see "Squaring the stock"). |
 
 `scripts/check_cam.py` has `check(args)`, the toolpath check, and `summary(args)`, which lists each operation's tool, time, cut length, depth, extent and plunge points from the G-code, for comparing two builds.
 
@@ -99,9 +100,11 @@ The JSON lists, among other things:
 
 Before building, confirm with the user, briefly and in one message:
 
+- **Squaring the stock.** When the part needs two setups and the stock is sawn, suggest squaring the stock's corners first (see "Squaring the stock"). The operator indicates to those corners after flipping the stock, so the bottom setup lines up with the top. If the user agrees, ask for the sawn stock's size, its tolerance, the squared size, and which edges the vise clamps, the short or the long ones; make that program before this part's. This part's stock is then the squared size.
 - **Stock.** Ask whether the stock has the same X and Y size as the part, and whether it has the same thickness, and, for each that differs, the stock's dimensions. The answers and `analyze`'s features decide the machining strategy (see "Machining strategy"): tell the user which one `build` will use, the setups and programs it makes, and, with one setup, that the bottom face stays as the stock left it and is not deburred. For stock of the part's size along a side, pass the part's `size_mm` value for that side, as `analyze` printed it, in the design's axes. The lab's usual stock is a 2″ × 150 mm bar (50.8 × 150 mm), 6.35 mm or 19 mm thick, or a 150 × 150 mm plate about 6.2 mm thick. Where the part sits in the stock is in [references/conventions.md](references/conventions.md), "Setups"; with two setups, `bottom` (below) moves it in the stock's thickness, which shifts facing time between the top and bottom programs, so the user can choose when to come back to flip the stock.
 - **Taps.** Lab parts mark tapped holes with Fusion's Hole command, Tapped type, threads not modeled, which leaves a plain hole at the minor diameter. `build` reads that thread data itself. For a plain hole with a `tap_candidate` (one whose `thread` is empty), ask whether it is tapped, and pass the answer as `taps`, keyed by the diameter exactly as `analyze` printed it, for example `{"1.623": "M2"}`. Supported threads: M2, M2.5, M3 and M4; their pre-drilling and thread-milling settings are in [references/threads.toml](references/threads.toml).
 - **Tab height**, in window machining, if `analyze` moved `tab_z` (or, with one setup, `tab_z_one_sided`) because a pocket opens to the side; the user may prefer another height, passed as `tab_z`.
+- **Whose programs.** Every NC program's name and file start with the user's initials or name. Without `user`, `build` uses the initials of the Fusion account's name: tell the user what those are, and pass `user` if they want something else.
 - **A Part design becomes a Hybrid one.** `build` adds components, which a Part design cannot hold, so it switches the design to Hybrid, which keeps its modelling, and warns. Saving the document keeps the change.
 - **What `build` adds to the design**: a `carvera-cam` sketch (entry points, corner chains and tab spans), section sketches for shelves, planar patches for the facing (`carvera-cam faces`), the tabs as bodies (`carvera-cam tabs`), and a model of the lab's Saunders fixture and vise per setup, so that the simulation checks the tool against them. It redraws them on every build, and hides all but the part.
 - **The machine and post** come from the Carvera Community's repository on GitHub. The first build after each new upstream machine uploads its 3D model, with the lab's bed recess, to a Fusion project named `carvera-cam` in the user's hub; say so the first time.
@@ -120,6 +123,7 @@ def run(_context: str):
         'stock': {'x': 50.8, 'y': 150, 'z': 6.35},
         'taps': {'1.623': 'M2'},
         'name': '<part name for the NC programs>',
+        'user': '<initials or name>',
     })
 ```
 
@@ -165,6 +169,11 @@ It prints `"status": "partial"`, with the operations not yet generated under `pe
 When done, it reports every operation. If Fusion discards thread-mill passes, it lowers that operation's pass count below the one `build` computed from `threads.toml` and lists the change under `adjusted`; report any such change to the user.
 Any operation with `"toolpath": false`, `hasError` or `hasWarning` needs attention before the program is used.
 
+Once every operation has a valid toolpath, `generate` posts every NC program `build` made and lists the `.cnc` files under `posted`, so the files always match the toolpaths.
+They go to each program's output folder, Fusion's `NC Programs` folder by default, or to `{'folder': ...}`.
+While an operation has no valid toolpath, it posts nothing and says why under `not_posted`.
+Whenever a toolpath changes, by a new build, an edit or a regeneration, run `generate` again, so that it posts the programs again.
+
 ### 7. Check and review
 
 Always do this step, without asking, unless the user asks to skip it.
@@ -187,13 +196,46 @@ This step needs Windows, where `sim_ui.ps1` runs; elsewhere, ask the user to run
 Report to the user, plainly:
 
 - the tool list by slot (T1, T2, …), and which slots need a manual tool change;
-- the NC programs and their order on the machine: run `_top`; with two setups, flip the part and run `_bottom`; in window machining, hot-glue the part to the stock round it, then run `_tabs` last, which cuts the four tabs and frees the part (in Fusion they are named `<part>_top (carvera-cam)` and so on; the files they write are `<part>_top.nc` and so on);
+- the `.cnc` files `generate` last posted, with their paths, and the NC programs' order on the machine: run `_top`; with two setups, flip the part and run `_bottom`; in window machining, hot-glue the part to the stock round it, then run `_tabs` last, which cuts the four tabs and frees the part (in Fusion they are named `<user>_<part>_top (carvera-cam)` and so on; the files they write are `<user>_<part>_top.cnc` and so on);
 - the total machining time, and that aluminum runs the same programs at 200% feed and spindle override;
 - every warning from `build`, `generate` and the check, and every feature the generator did not machine;
 - what the simulation flagged in each setup, and where the simulated stock differs from the part beyond the differences by design;
 - any change you made to the skill.
 
-Post-process (write the G-code) only when the user asks.
+## Squaring the stock
+
+Sawn stock has no square edge to indicate to, so after flipping it the bottom setup cannot be lined up with the top.
+`square` makes a one-setup program that cuts the stock's corners square and to size.
+The operator then holds the stock by them and indicates to them for both of the part's setups.
+[references/conventions.md](references/conventions.md), "Squaring the stock", has the geometry and its limits.
+
+```python
+def run(_context: str):
+    runpy.run_path(SCRIPTS + r'\carvera_cam.py')['square']({
+        'stock': {'x': 202, 'y': 155, 'z': 15.9, 'tol': 1},
+        'size': {'x': 200, 'y': 152},
+        'clamp': 'short',
+    })
+```
+
+`stock` is the sawn stock's nominal size, and `tol` how far its X and Y may be off it, either way; `size` is the squared size.
+`clamp` is the edges the vise clamps, `"short"` or `"long"`; always ask the user, since `square` has no default.
+The jaws then open to the stock's size across those edges; past 210 mm, as far as the lab's vise opens, `build` warns.
+`square` opens a new, unsaved document and models the squared stock there, as the body `squared stock`.
+It then runs `build` on that body, as stock held by its sides, and prints what `build` prints.
+The NC program is `<user>_square-<x>x<y>x<z>_top`, unless you pass `name`; `user` is as for `build`.
+
+The middles of the clamped edges stay as sawn.
+The cut runs along the other two edges and 10 mm (`notch`) onto each clamped edge from each corner.
+It goes through the stock with the 3.175 mm end mill where that end mill's flute reaches, and else with Makera's 6 × 17 mm Spiral O metal end mill, up to 16.5 mm of stock.
+The 6 mm end mill needs a 6 mm collet in its tool holder.
+Without `"chamfer": true` the cut edges are not deburred, and rule DB1 reports them.
+Each pass plunges at its start into at most a 0.5 mm strip of the stock's edge, which rule E4 reports, by design.
+
+Then go on from step 6: generate, check and review, and simulate.
+Report as step 9 says, and add where the operator places the origin along the jaws: half the stock's nominal length from the middle of its measured length, so that each end loses the same copper.
+The end cut side-mills, in full-depth passes 0.3 mm apart, so that the whole flute cuts.
+For 202 × 155 × 15.9 mm stock squared to 200 × 152 mm with the short edges clamped, the program is one operation with the 6 mm end mill as T4: seven side-milling passes, then the last one repeated along the walls as a finishing pass, 24 min in all.
 
 ## Improving the skill
 
