@@ -12,7 +12,8 @@ Otherwise it
      are lost apart from their crash recovery);
   2. closes the Fusion Error Report window, if any;
   3. with Fusion stopped, clears the crash-recovery entries of the documents whose
-     creationId is in -Throwaway, each one's element in AutoSavedFileList.xml and its
+     creationId or name is in -Throwaway (a cloud document's entry may carry no
+     creationId, only its name), each one's element in AutoSavedFileList.xml and its
      .backup file, so that the Recovered Documents window, which blocks every MCP
      call, does not open for them; it lists every other entry under "kept", and
      leaves those for the user to decide on;
@@ -24,7 +25,7 @@ and prints the result as JSON. It exits with 1 if Fusion has not started within
 -TimeoutS seconds, or if it is still running and -Stop was not given.
 
   powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -Status
-  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 [-Stop] [-Throwaway <id>,<id>] [-TimeoutS 300]
+  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 [-Stop] [-Throwaway <id or name>,...] [-TimeoutS 300]
 #>
 param([switch]$Status, [switch]$Stop, [string[]]$Throwaway = @(), [int]$TimeoutS = 300)
 $ErrorActionPreference = 'Stop'
@@ -81,7 +82,8 @@ foreach ($f in Get-ChildItem $root -Directory -ErrorAction SilentlyContinue) {
         $get = { param($n) if ($e.HasAttribute($n)) { $e.GetAttribute($n) } elseif ($e[$n]) { $e[$n].InnerText } else { '' } }
         $entry = [ordered]@{ name = (& $get 'Name'); creationId = (& $get 'DocGuid') }
         $backup = & $get 'RecoveryPath'
-        if ($Throwaway -contains $entry.creationId) {
+        if (($entry.creationId -and $Throwaway -contains $entry.creationId) -or
+            ($entry.name -and $Throwaway -contains $entry.name)) {
             if ($backup -and (Test-Path $backup)) { Remove-Item $backup -Force }
             [void]$e.ParentNode.RemoveChild($e)
             $changed = $true
