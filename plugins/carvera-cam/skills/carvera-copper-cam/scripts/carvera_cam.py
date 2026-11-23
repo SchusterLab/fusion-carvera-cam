@@ -3324,12 +3324,24 @@ def _too_near(paths, walls, clear):
     return False
 
 
-def _same_path(p, q):
-    """True when two sketched paths run over the same points, either way round."""
-    pt = lambda sp: (round(sp.geometry.x, 4), round(sp.geometry.y, 4))
-    ends = lambda pth: sorted(tuple(sorted((pt(c.startSketchPoint), pt(c.endSketchPoint))))
-                              for c in pth)
-    return ends(p) == ends(q)
+def _same_path(p, q, tol=1e-4):
+    """True when two sketched paths run over the same points, either way round,
+    within `tol` cm. Rounding the points instead would split a pair that lands
+    on a rounding boundary, such as the two passes 1.5875 mm off the walls of a
+    3.175 mm slot."""
+    if len(p) != len(q):
+        return False
+    xy = lambda sp: (sp.geometry.x, sp.geometry.y)
+    near = lambda a, b: abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol
+    left = [(xy(c.startSketchPoint), xy(c.endSketchPoint)) for c in q]
+    for c in p:
+        s, e = xy(c.startSketchPoint), xy(c.endSketchPoint)
+        k = next((i for i, (a, b) in enumerate(left) if (near(s, a) and near(e, b))
+                  or (near(s, b) and near(e, a))), None)
+        if k is None:
+            return False
+        left.pop(k)
+    return True
 
 
 def _simplify(pts, tol):
@@ -4192,12 +4204,16 @@ def _stock_box(body, stock):
     bb = body.boundingBox
     lo, hi = bb.minPoint, bb.maxPoint
     sx, sy, sz = stock['x'] / 10, stock['y'] / 10, stock['z'] / 10
-    if stock.get('x_mode') == 'left':
+    # centred along X, set off an end (stock "end", see _stock_end), or placed
+    # by x_mode and x_offset
+    cx = (lo.x + hi.x) / 2
+    if stock.get('x_end'):
+        cx = (hi.x + stock['x_offset'] / 10 - sx / 2 if stock['x_end'] > 0
+              else lo.x - stock['x_offset'] / 10 + sx / 2)
+    elif stock.get('x_mode') == 'left':
         cx = lo.x - stock.get('x_offset', 10) / 10 + sx / 2
     elif stock.get('x_mode') == 'right':
         cx = hi.x + stock.get('x_offset', 10) / 10 - sx / 2
-    else:
-        cx = (lo.x + hi.x) / 2
     if stock.get('y_mode', 'back') == 'back':
         y1 = hi.y + stock.get('y_offset', 10) / 10
         y0 = y1 - sy
@@ -4501,13 +4517,25 @@ def _setup(cam, name, body, machine, stock, top, x_axis, vise=None, warnings=Non
         _set(p, 'job_stockFixedZ', '%gmm' % stock['z'])
         _set(p, 'job_stockFixedXMode', "'%s'" % STOCK_X_MODE[stock.get('y_mode', 'back')])
         _set(p, 'job_stockFixedXOffset', '%gmm' % stock.get('y_offset', 10))
-        _set(p, 'job_stockFixedYMode', "'%s'" % STOCK_Y_MODE[stock.get('x_mode', 'center')])
-        if stock.get('x_mode', 'center') != 'center':
-            _set(p, 'job_stockFixedYOffset', '%gmm' % stock.get('x_offset', 10))
+        end = stock.get('x_end')
+        if end:
+            # set off the model's +X or -X end (stock "end"); the setup's Y is
+            # the model's -X, so the +X end is the box's front
+            _set(p, 'job_stockFixedYMode', "'%s'" % ('front' if end > 0 else 'back'))
+            _set(p, 'job_stockFixedYOffset', '%gmm' % stock['x_offset'])
+        else:
+            _set(p, 'job_stockFixedYMode', "'%s'" % STOCK_Y_MODE[stock.get('x_mode', 'center')])
+            if stock.get('x_mode', 'center') != 'center':
+                _set(p, 'job_stockFixedYOffset', '%gmm' % stock.get('x_offset', 10))
         _set(p, 'job_stockFixedZMode', "'bottom'")
         _set(p, 'job_stockFixedZOffset', '%gmm' % stock['bottom'])
         _set(p, 'wcs_origin_mode', "'stockPoint'")
-        _set(p, 'wcs_origin_boxPoint', "'%s'" % stock.get('origin', WCS_CORNER[True]))
+        # with stock "end", the origin on the end the stock is set off, so that
+        # the error in its length falls at the other end: `top 2` is at the
+        # model's +X, `top 4` at its -X; else stock "origin"
+        _set(p, 'wcs_origin_boxPoint', "'%s'" % (
+            'top 4' if end and end < 0 else WCS_CORNER[True] if end
+            else stock.get('origin', WCS_CORNER[True])))
     else:
         _set(p, 'job_stockMode', "'previoussetup'")
         # turned about the setup's X axis (the model's Y), as the operator
@@ -5695,7 +5723,9 @@ def _end_chains(sk, a, pieces, plan):
     stock's sides far enough that the end mill's edge starts and ends 1 mm
     clear of them, plus the stock's tolerance (stock "tol") (conventions.md,
     "Setups"). The outline must lie on the gripped
-    sides wherever the jaws reach."""
+    sides wherever the jaws reach. Each chain's "side" is the most copper its
+    end cut side-mills (plan "end_ref" at the end the stock is set off, or plan
+    "end_stock"), or None where it slots through the stock."""
     bb = a['body'].boundingBox
     ylo, yhi = bb.minPoint.y, bb.maxPoint.y
     ends = lambda pc: (_flat(_point_on(pc, 0)), _flat(_point_on(pc, pc['len'])))
@@ -5707,7 +5737,8 @@ def _end_chains(sk, a, pieces, plan):
         return next((y for y in (ylo, yhi) if abs(p.y - y) < 1e-4 and abs(q.y - y) < 1e-4), None)
     sides = [side_of(pc) for pc in pieces]
     cx = (bb.minPoint.x + bb.maxPoint.x) / 2
-    lo, hi = cx - FX_JAW_WIDTH / 20, cx + FX_JAW_WIDTH / 20
+    jx = plan.get('stock_cx', cx)  # the vise is centred on the stock
+    lo, hi = jx - FX_JAW_WIDTH / 20, jx + FX_JAW_WIDTH / 20
     for y in (ylo, yhi):
         spans = sorted(tuple(sorted((p.x, q.x))) for pc, sy in zip(pieces, sides) if sy == y
                        for p, q in [ends(pc)])
@@ -5737,17 +5768,30 @@ def _end_chains(sk, a, pieces, plan):
         first, last = pieces[run[0]], pieces[run[-1]]
         p0, p1 = ends(first)[0], ends(last)[1]
 
-        def lead(p, pc):
-            # straight out of the stock, square to its side, so that the tool
-            # enters and leaves away from the jaws. An outline that starts
-            # with an arc centred outside the stock, such as the step of
-            # squared stock, first runs on round that arc's circle to where it
-            # is square to the side: the run-on then meets the outline without
-            # a turn towards the tool, which would keep the tool off the start
-            # of the outline
+        def lead(p, pc, out):
+            # straight out of the stock, so that the tool enters and leaves in
+            # the air. An outline that leaves the side along a slanted line,
+            # such as a chamfered corner, runs on along that line: the tool
+            # then meets the stock's end wherever the stock's length puts it.
+            # `out` is 1 where the run leaves along pc, -1 where it enters. A
+            # line within 30 degrees of the side would run on too far along
+            # it, and the run-on must stay off the jaws; failing either, it
+            # runs on square to the side instead, as does a line square to it
             s = 1 if abs(p.y - yhi) < abs(p.y - ylo) else -1
             side = yhi if s > 0 else ylo
             g = pc['edge'].geometry
+            if isinstance(g, adsk.core.Line3D):
+                u = _direction(pc, 0, pc['len'])
+                u = adsk.core.Vector3D.create(out * u.x, out * u.y, 0)
+                if 0.5 <= u.y * s < 1 - 1e-6:
+                    q = adsk.core.Point3D.create(p.x + u.x * off / (u.y * s), side + s * off, 0)
+                    if not lo - off < q.x < hi + off:
+                        return q, None, u
+            # square to the side. An outline that starts with an arc centred
+            # outside the stock, such as the step of squared stock, first runs
+            # on round that arc's circle to where it is square to the side:
+            # the run-on then meets the outline without a turn towards the
+            # tool, which would keep the tool off the start of the outline
             ext = None
             if isinstance(g, adsk.core.Arc3D) and (g.center.y - side) * s > 1e-4:
                 c, r = g.center, g.radius
@@ -5758,30 +5802,39 @@ def _end_chains(sk, a, pieces, plan):
                                              c.y + r * math.sin(a_p + da / 2), 0)
                 ext = (q, m)
                 p = q
-            return adsk.core.Point3D.create(p.x, side + s * off, 0), ext
+            return adsk.core.Point3D.create(p.x, side + s * off, 0), ext, None
         lines = sk.sketchCurves.sketchLines
         arcs = sk.sketchCurves.sketchArcs
-        (a0, e0), (a1, e1) = lead(p0, first), lead(p1, last)
+        (a0, e0, u0), (a1, e1, u1) = lead(p0, first, -1), lead(p1, last, 1)
         q0, q1 = e0[0] if e0 else p0, e1[0] if e1 else p1
-        # a side-milled end cut (plan "end_stock", see end_cut) plunges at the
-        # start of each full-depth pass instead of entering the stock from the
-        # side at the cutting feed: no run-on, so it starts where the outline
-        # (or the run round its arc) is square to the side
-        plunge = bool(plan.get('end_stock'))
+        mid = sum(q.x for i in run for q in ends(pieces[i])) / (2 * len(run))
+        ref = plan.get('end_ref')
+        side_mm = ref[1] if ref and (mid > cx) == (ref[0] > 0) else plan.get('end_stock')
+        # a side-milled end cut (see end_cut) plunges at the start of each
+        # full-depth pass instead of entering the stock from the side at the
+        # cutting feed: no run-on square to the side, so it starts where the
+        # outline (or the run round its arc) is square to the side. A run-on
+        # along a slanted line stays: it meets the stock at its corner
+        plunge = side_mm is not None
         head = [arcs.addByThreePoints(e0[0], e0[1], p0)] if e0 else []
         tail = [arcs.addByThreePoints(p1, e1[1], e1[0])] if e1 else []
-        if plunge:
-            a0, a1 = q0, q1
+        if plunge and not u0:
+            a0 = q0
         else:
             head = [lines.addByTwoPoints(a0, q0)] + head
+        if plunge and not u1:
+            a1 = q1
+        else:
             tail = tail + [lines.addByTwoPoints(q1, a1)]
-        if plunge and not e0:
+        if u0:
+            d = adsk.core.Vector3D.create(-u0.x, -u0.y, 0)
+        elif plunge and not e0:
             d = _direction(first, 0, first['len'])
         else:
             s0 = 1 if abs(p0.y - yhi) < abs(p0.y - ylo) else -1
             d = adsk.core.Vector3D.create(0, -s0, 0)
         xs = [a0.x, a1.x] + [q.x for i in run for q in ends(pieces[i])]
-        out.append({'curves': head + curves + tail, 'start': a0, 'dir': d,
+        out.append({'curves': head + curves + tail, 'start': a0, 'dir': d, 'side': side_mm,
                     'box': (min(xs), min(a0.y, a1.y), max(xs), max(a0.y, a1.y))})
     return out
 
@@ -6389,7 +6442,7 @@ class _Side:
             self.window_depth = self.thickness + 0.5
         self.entry = [lay['entry']] if lay else []
         if self.plan.get('ends') and top:
-            ops['main'].append(self.end_cut('rough', 'true', ''))
+            ops['main'].extend(self.end_cut('rough', 'true', ''))
         if self.facing:
             ops['main'].append(self.face_op('rough', 'true', '', allow))
         # floors the small end mills cut through slots (see below)
@@ -6534,7 +6587,7 @@ class _Side:
             bands = self.entry_seq if which == 'rough' else [('mill', 0, self.outline_depth[top])]
             # the 6 mm end mill finishes within its one operation (end_cut)
             if plan.get('ends') and top and which == 'finish' and plan['end_tool'] == ENDMILL:
-                ops['main'].append(self.end_cut(which, multi, suffix))
+                ops['main'].extend(self.end_cut(which, multi, suffix))
             if plan['outline'] and plan.get('rough') == '6' and which == 'rough':
                 op = self.outline_6mm()
                 if op is not None:
@@ -7575,27 +7628,41 @@ class _Side:
         """The cut that frees the part's ends, when the vise holds it by its
         sides: through the whole stock from its top, starting and ending in the
         air past the stock's sides (see _end_chains), first of all, so that the
-        facing enters at the end of the part through its groove."""
-        params = dict(CONTOUR, doMultipleDepths=multi, topHeight_mode="'from stock top'",
-                      topHeight_offset='0mm', bottomHeight_mode="'from stock bottom'",
-                      bottomHeight_offset='%gmm' % -END_BREAK)
-        side = self.plan.get('end_stock')
-        if which == 'rough' and side:
-            # side-milled: full-depth passes SIDE_STEPOVER apart, outermost
-            # first, so that the whole flute cuts, not only its tip
-            params.update(doMultipleDepths='false', doMultipleFinishingPasses='true',
-                          numberOfFinishingStepovers=str(max(1, math.ceil(side / SIDE_STEPOVER - 1e-6))),
-                          finishingStepover='%gmm' % SIDE_STEPOVER)
-        ends = _sel_layout_chains(self.lay['ends'] if self.lay else [], True)
+        facing enters at the end of the part through its groove. The rough cut
+        is one operation, "Ends side-milled", for the ends it side-mills (each
+        chain's "side"), then another for those it slots; the finishing pass is
+        one operation."""
+        chains = self.lay['ends'] if self.lay else []
+        groups = {}
+        for ch in chains:
+            groups.setdefault(ch['side'] if which == 'rough' else None, []).append(ch)
+        if not groups:  # the dry run, which needs only the tool
+            groups = {self.plan.get('end_stock') if which == 'rough' else None: []}
         desc = _end_tool(self.plan)[0]
-        if desc != ENDMILL:
-            params['nullPass'] = 'true'
         # the 3.175 end mill roughs and finishes as two tools (T2, T3); the
         # 6 mm one finishes by repeating its last pass (nullPass, Fusion's
         # "Repeat Finishing Pass") in the same operation
         key = (ENDMILL, which) if desc == ENDMILL else (desc, None)
-        return self.b.op(self.setup, 'contour2d', key, 'Ends' + suffix, params,
-                         ends, barrier=True)
+        out = []
+        # side-milled first: a single-depth contour right after a multi-depth
+        # one on the same tool reads as a finishing pass on the roughing end
+        # mill (check_cam rule N6)
+        for side, chs in sorted(groups.items(), key=lambda kv: kv[0] is None):
+            params = dict(CONTOUR, doMultipleDepths=multi, topHeight_mode="'from stock top'",
+                          topHeight_offset='0mm', bottomHeight_mode="'from stock bottom'",
+                          bottomHeight_offset='%gmm' % -END_BREAK)
+            if side is not None:
+                # side-milled: full-depth passes SIDE_STEPOVER apart, outermost
+                # first, so that the whole flute cuts, not only its tip
+                params.update(doMultipleDepths='false', doMultipleFinishingPasses='true',
+                              numberOfFinishingStepovers=str(max(1, math.ceil(side / SIDE_STEPOVER - 1e-6))),
+                              finishingStepover='%gmm' % SIDE_STEPOVER)
+            if desc != ENDMILL:
+                params['nullPass'] = 'true'
+            name = 'Ends side-milled' if side is not None and len(groups) > 1 else 'Ends'
+            out.append(self.b.op(self.setup, 'contour2d', key, name + suffix, params,
+                                 _sel_layout_chains(chs, True), barrier=True))
+        return out
 
     def staged_bore(self, hs, which, tool, params, bottom_offset, name):
         """A bore op for the holes `hs`; a rough bore deeper than the drill
@@ -8585,6 +8652,32 @@ def _turned_tab_z(body, top, value, back=False):
     return mm(q.z) if not back else mm(q.asArray()[axis])
 
 
+def _stock_end(body, stock, top, quarter, a):
+    """stock["end"], {"-Y": mm} in the design's axes, for stock held by its sides:
+    the part's end, turned as build turns it, that the stock's end lies `mm`
+    past, as {"x_end": +1 or -1, the turned part's X end, "x_offset": mm}. The
+    WCS origin goes on that end of the stock (see _setup), so that the error in
+    the stock's length falls at its other end, and the end cut side-mills that
+    end when it is narrower than the end mill (see _end_chains)."""
+    (k, v), = stock['end'].items()
+    if k not in TOPS or k[1] == 'Z':
+        raise RuntimeError('stock["end"] must name one end, "+X", "-X", "+Y" or "-Y", in the '
+                           "design's axes")
+    vec = adsk.core.Vector3D.create(*[(1 if k[0] == '+' else -1) * (k[1] == c) for c in 'XYZ'])
+    m = _top_matrix(body, top)
+    if quarter:
+        m.transformBy(_quarter_matrix(body))
+    vec.transformBy(m)
+    if abs(vec.x) < 0.99:
+        raise RuntimeError("stock[\"end\"] must name one of the part's ends, which the end cut "
+                           'frees, not a side the vise grips')
+    spare = stock['x'] - a['size'][0]
+    if not -1e-6 <= v <= spare + 1e-6:
+        raise RuntimeError('stock["end"] must be between 0 and %g mm, the stock longer than the '
+                           'part' % round(spare, 3))
+    return {'x_end': 1 if vec.x > 0 else -1, 'x_offset': v}
+
+
 def _quarter_turn(body, stock, top='+Z'):
     """Must the part be turned a quarter about Z? When the stock fits the part
     along the turned part's X only, the vise must grip that side, and the jaws
@@ -8619,7 +8712,11 @@ def build(args):
                   X and Y size, or of its size along one side for a part longer
                   than the jaws are wide, needs no outline cut or tabs (see
                   _strategy); build turns the part a quarter about Z when the
-                  stock fits along the design's X only (see _quarter_turn)
+                  stock fits along the design's X only (see _quarter_turn).
+                  For stock held by its sides, "end": {"-Y": mm} (the end in
+                  the design's axes) puts the stock's end that far past the
+                  part's end, instead of centring the part along the stock
+                  (see _stock_end)
       sides:     1 or 2 setups (default: 2 when the bottom has features to cut or
                  stock to face, else 1)
       taps:      {"1.6": "M2", ...} hole diameter (as analyze prints it) -> thread
@@ -8732,6 +8829,11 @@ def build(args):
     ends = strategy['ends']
     if not outline:  # the stock fits the part across the jaws, so it sits where the part is
         stock = dict(stock, y_mode='back', y_offset=0)
+    if stock.get('end'):
+        if not ends:
+            raise RuntimeError('stock["end"] places stock held by its sides along its length, '
+                               'and this stock is not held by its sides')
+        stock = dict(stock, **_stock_end(body0, stock, top_face, quarter, a))
     # stock left below the part; centred by default. Moving the part up or down
     # shifts machining time between the top and bottom setups, and so when the
     # operator has to come back to flip the stock. One side: on the stock's bottom.
@@ -8868,6 +8970,14 @@ def build(args):
         'end_tool': strategy['end_tool'],
         'tol': stock.get('tol', 0.0),
         'end_stock': args.get('end_stock'),
+        # the end the stock is set off (stock "end"): its X side, and the most
+        # copper its end cut side-mills, or None when that is the end mill's
+        # width or more and the end cut slots it as it does the other end
+        'end_ref': (stock['x_end'], stock['x_offset'] + stock.get('tol', 0.0)
+                    if stock['x_offset'] + stock.get('tol', 0.0) < _end_tool(
+                        {'end_tool': strategy['end_tool']})[1] - 1e-6 else None)
+        if stock.get('x_end') else None,
+        'stock_cx': sum(p[0] for p in _stock_box(body, stock)) / 2,  # cm: the jaws' centre
         'tab': {'band': band, 'overlap': overlap, 'width': tab_width, 'z': tab_z,
                 'count': n_tabs},
         # Fusion's tabs in the snip-off tabs' outline cut (outline_through)
@@ -8997,6 +9107,13 @@ def build(args):
     if ends:
         log.insert(0, "the stock fits the part along its sides, which the vise grips: no tabs, "
                       "and the part's ends are cut free first, through the stock")
+        if stock.get('x_end'):
+            (k, v), = stock['end'].items()
+            log.insert(1, "the stock's %s end is %g mm past the part's, and the origin is on "
+                          'that end, so that any error in the stock\'s length falls at its other '
+                          'end; %s' % (k, v, 'the end cut side-mills the %s end' % k
+                                       if plan['end_ref'][1] is not None else
+                                       'the end cut slots both ends'))
     elif not outline:
         log.insert(0, "the stock is the part's size: no outline cut and no tabs")
     where = ('turned in place by the Move feature "%s", which the next build deletes, '

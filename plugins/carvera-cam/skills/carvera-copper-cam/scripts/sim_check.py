@@ -494,6 +494,11 @@ def simulate(args):
     bad = [o.name for o in ops if not o.isToolpathValid]
     if bad:
         raise RuntimeError('generate these toolpaths first: %s' % bad)
+    # Started from another workspace, as after the document is reopened in
+    # Design, the command reports itself active but never opens its window
+    ws = ui.workspaces.itemById('CAMEnvironment')
+    if ui.activeWorkspace.id != ws.id:
+        ws.activate()
     ui.activeSelections.clear()
     for x in ops if names else setups:
         ui.activeSelections.add(x)
