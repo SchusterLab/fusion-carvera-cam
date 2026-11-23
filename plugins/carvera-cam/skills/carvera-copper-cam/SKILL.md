@@ -50,6 +50,7 @@ The stock decides how the part is machined, and `build` works it out from the st
 | `analyze(args)` | Recognizes the part's holes, tapped holes, pocket floors, through windows and faces, and prints them as JSON. Changes nothing. |
 | `build(args)` | Deletes what an earlier build made (setups ending in `(carvera-cam)`, and the `carvera-cam` sketches and planes), then creates the setups, tools, operations and NC programs. It orders each setup's operations for the fewest tool changes, keeping each one after those it depends on (conventions.md, "Run order"). Does not compute toolpaths. |
 | `generate(args)` | Computes the toolpaths within a time budget and reports each operation's errors, warnings and machining time. |
+| `status(args)` | Reports, without changing anything, which operations Fusion is generating and how far it has got, which have no valid toolpath yet, and which have errors. It returns at once and runs from a read-only script, so it works while Fusion is busy (see "6. Generate the toolpaths"). |
 | `square(args)` | Models sawn stock with its corners cut square and to size, in a new document, and builds the program that cuts them (see "Squaring the stock"). |
 | `bottom_stock(args)` | With snip-off tabs, makes the part as the top setup's simulation leaves it the bottom setup's stock (see [references/simulation.md](references/simulation.md), "Snip-off tabs"). |
 | `deburr_from_stock(args)` | Leaves out of the deburrs the edges beside copper the simulated stock keeps, which the simulation flags as `Stock+Shoulder` (see the same section). |
@@ -168,7 +169,19 @@ def run(_context: str):
     runpy.run_path(SCRIPTS + r'\carvera_cam.py')['generate']({'budget': 50})
 ```
 
-If it prints `"status": "running"`, call it again; it resumes where it stopped.
+If it prints `"status": "running"`, Fusion goes on generating after the call returns.
+Check its progress with `status` about every 10 s, from a read-only script:
+
+```python
+def run(_context: str):
+    runpy.run_path(SCRIPTS + r'\carvera_cam.py')['status']({})
+```
+
+It prints `idle`, the operations Fusion is generating with its progress, the ones without a valid toolpath under `invalid`, and those with an error.
+`{'all': True}` lists every operation.
+Once `idle` is true, call `generate` again: it resumes where it stopped, starting what is left or, when every toolpath is valid, finishing.
+Calling `generate` while Fusion is still busy works too, but the call then waits for up to its budget, and you learn nothing until it returns.
+`{'budget': 5}` makes it start the work and return.
 `{'limit': 8}` starts at most 8 operations per call, which keeps each call short on a large part.
 It prints `"status": "partial"`, with the operations not yet generated under `pending`, until every operation has a toolpath.
 When done, it reports every operation. If Fusion discards thread-mill passes, it lowers that operation's pass count below the one `build` computed from `threads.toml` and lists the change under `adjusted`; report any such change to the user.
@@ -287,14 +300,16 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
 
 **Dialogs.**
 - While the user has a command dialog open, such as Sketch or Extrude, `execute` refuses any script that is not read-only: "Cannot perform 'script' while a command dialog is open".
-- A read-only script still runs, but only `analyze` is one. `build`, `generate` and `check` all change the document, `check` by adding a temporary NC program.
+- A read-only script still runs, but only `analyze` and `status` are read-only. `build`, `generate` and `check` all change the document, `check` by adding a temporary NC program.
 - Ask the user to close the dialog, and wait for them to say so.
-- A modal window, such as Recovered Documents after a crash, blocks every call, read-only ones included: each one times out. Ask the user to close it.
+- A modal window, such as Recovered Documents after a crash, blocks every call, read-only ones included: each one times out. Ask the user whether to recover a document from Recovered Documents or close it. `fusion_restart.ps1` does either (see "A crash or a hang").
 
 **Long calls.**
 - A call that runs past about a minute times out, but its script goes on running in Fusion, and the next call waits behind it. Send one call at a time, and after a timeout, wait for the script to finish before sending another.
 - A call that keeps Fusion busy much longer can crash it. One call that ran `build` and then `generate` on the sample puck did both. Keep `build`, `generate` and `check` in separate calls, and let `generate` resume over several.
 - Never ask Fusion to generate a toolpath that is still valid: it opens a "No operation needs to be generated" message box, which blocks every later call until someone presses OK. `generate` asks only for toolpaths that are missing or out of date.
+- Never start a thread, or fire custom events, from a script to watch Fusion. A thread that fired a custom event every 10 s, to report on the midplate's toolpaths while they generated, crashed Fusion, and `fireCustomEvent` returned False in scripts the MCP server runs. Watch from outside with `status`, one short read-only call at a time.
+- Keep an edit that deletes what operations refer to, such as their sketch points or other operations, in a call of its own, and start generating in the next call. One call that recreated the midplate's entry points and their drilling, then started generating, crashed Fusion.
 - Don't make Fusion regenerate one operation over and over in a call, as when trying a parameter at several values: one that regenerated three chamfers at nine tip offsets each kept Fusion busy for 45 minutes, until it was stopped. Bound every wait for a toolpath, as `generate` does, and try a few values per call.
 - A call that may run past a minute, such as `build` on a large part, should write what it prints to a file, with `faulthandler` on, so that a crash still leaves the Python line it crashed at:
 
@@ -334,6 +349,8 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
    - It lists every other recovery entry under `kept`, and leaves it. Such an entry may hold the user's own unsaved work: ask the user what to do with it before the next call, since its window blocks every call until someone closes it.
    - The entries are in `%LOCALAPPDATA%\Autodesk\Autodesk Fusion 360\<user id>\CrashRecovery`. `AutoSavedFileList.xml` has one element per document, with its `Name`, its `DocGuid` (the document's `creationId`) and its `RecoveryPath`, a `.backup` file. The documents open in a running Fusion have entries too (`Fusion_PID` is that process's id), and stopping Fusion turns them into recoveries.
    - Add `-CloseRecovery` to close the Recovered Documents window that then opens for the kept entries; closing it keeps their recovery files. Alone, `-CloseRecovery` closes that window in a running Fusion.
+   - Add `-Recover <name>` to open the kept entry whose file name starts with `<name>`, such as the user's document, instead: it waits until Fusion shows it, and lists every entry with the time it was saved. Alone, it does the same in a running Fusion.
+     The recovered document is a new, unsaved one named `<name> (~recovered)`, with a new `creationId`, and holds what Fusion had autosaved when it crashed. Check what it holds before going on, and save it only when the user asks.
 3. Open the part again, make a new throwaway copy where one was lost, and go on from the step that crashed.
 4. If it was a call that crashed, read the `faulthandler` file it wrote: its first lines name the Python line Fusion crashed at. A crash that comes back at the same line is a bug in the skill: fix it (see "Improving the skill"). It may follow an update: Fusion updates itself when it starts, and the version number (`app.version`) and the `webdeploy` folder in the trace change. Fusion 2706.1.14 crashed with an access violation where `build` set a height's reference geometry, or an open chain of sketch curves, on an operation's input; `build` now sets those on the operation once it is made. To find such a line, log each operation's name to a file before `Builder.make` makes it, and apply a doubtful selection to a throwaway operation one variant at a time, logging each before Fusion runs it.
 5. On the 78 × 130 mm portaPLUTO midplate, Fusion crashed with an access violation in `applyCurveSelections`, at the bottom setup's passes along open pockets' walls, when `build` ran again in a document that already had a build. Each time, `build` in a fresh copy of the part ran through, so build a large part in a fresh copy: import the part again (`importManager.importToNewDocument`) rather than build twice in one document.

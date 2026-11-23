@@ -9429,6 +9429,55 @@ def generate(args=None):
                       'operations': report}, indent=1))
 
 
+def status(args=None):
+    """Report how far generation has got, without changing anything: for each
+    operation of this module's setups, whether Fusion is generating it (and how
+    far, Fusion's progress), whether its toolpath is valid, its error and
+    warning, and its machining time once valid. It returns at once, and it
+    works from a read-only script, which Fusion runs even while a command or
+    a toolpath keeps it busy, so poll it about every 10 s while toolpaths
+    generate, rather than calling generate, which waits up to its budget.
+    `idle` is true once nothing is generating: call generate then, to finish
+    (its fix-ups and posting) or to start what is left."""
+    cam = _cam(create=False)
+    if cam is None:
+        print(json.dumps({'idle': True, 'generating': [], 'invalid': [], 'errors': [],
+                          'operations': [], 'note': 'the document has no CAM yet'}))
+        return
+    rows, busy = [], []
+    for s in cam.setups:
+        if not s.name.endswith(SETUP_TAG):
+            continue
+        for o in s.allOperations:
+            if o.isSuppressed:
+                continue
+            row = {'setup': s.name, 'op': o.name, 'generating': o.isGenerating,
+                   'toolpath': o.hasToolpath and o.isToolpathValid}
+            if o.isGenerating:
+                busy.append(o.name)
+                try:
+                    row['progress'] = o.generatingProgress
+                except Exception:
+                    pass
+            for attr in ('error', 'warning'):
+                msg = getattr(o, attr, None)
+                if msg:
+                    row[attr] = msg.strip()[:200]
+            if row['toolpath'] and not o.isGenerating:
+                try:
+                    row['machining_time_min'] = round(
+                        cam.getMachiningTime(o, 1, 1, 1).machiningTime / 60, 1)
+                except Exception:
+                    pass
+            rows.append(row)
+    print(json.dumps({'idle': not busy, 'generating': busy,
+                      'invalid': [r['op'] for r in rows if not r['toolpath'] and not r['generating']],
+                      'errors': [r['op'] for r in rows if r.get('error')],
+                      'operations': rows if (args or {}).get('all') else
+                      [r for r in rows if r['generating'] or r.get('error')]},
+                     indent=1))
+
+
 def _reload_cam(log):
     """Make CAM take up the body as build turned it over. Until the document
     is activated again, Fusion 2706.1.17 drilled the hole faces of a body the

@@ -16,6 +16,11 @@ With -CloseRecovery alone, it presses Close on the Recovered Documents window of
 running Fusion, if one is open within -TimeoutS seconds (that window blocks every
 MCP call). Closing it keeps the recovery files; it opens again at the next start.
 
+With -Recover <name> alone, it opens the entry of that Recovered Documents window
+whose file name starts with <name>, such as the user's document after a crash,
+and waits until Fusion's title shows it. It prints the window's entries, each
+with the time it was saved, and exits with 1 if no entry matched.
+
 Otherwise it
   1. with -Stop, stops a Fusion that is still running (a hang: unsaved documents
      are lost apart from their crash recovery);
@@ -30,18 +35,19 @@ Otherwise it
      webdeploy folder fails with "Configuration file ... is missing or incomplete");
   5. waits until Fusion's window responds and its title, past "Initializing" and
      "Loading additional modules", stays the same for 5 s;
-  6. with -CloseRecovery, closes the Recovered Documents window, which opens for
-     the entries it kept;
+  6. with -Recover <name>, opens that entry of the Recovered Documents window,
+     which opens for the entries it kept; with -CloseRecovery, closes the window;
 and prints the result as JSON. It exits with 1 if Fusion has not started within
 -TimeoutS seconds, or if it is still running and -Stop was not given.
 
   powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -Status
   powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -Wait <log file> [-TimeoutS 600]
   powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -CloseRecovery [-TimeoutS 60]
-  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 [-Stop] [-Throwaway <id or name>,...] [-CloseRecovery] [-TimeoutS 300]
+  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -Recover <name> [-TimeoutS 60]
+  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 [-Stop] [-Throwaway <id or name>,...] [-Recover <name>] [-CloseRecovery] [-TimeoutS 300]
 #>
 param([switch]$Status, [string]$Wait = '', [switch]$Stop, [string[]]$Throwaway = @(),
-      [switch]$CloseRecovery, [int]$TimeoutS = 300)
+      [string]$Recover = '', [switch]$CloseRecovery, [int]$TimeoutS = 300)
 $ErrorActionPreference = 'Stop'
 $t0 = Get-Date
 # run with -File, "-Throwaway a,b" arrives as the one string "a,b"
@@ -82,6 +88,56 @@ function Close-Recovery([int]$seconds) {
     return $false
 }
 
+# opens the entry of the Recovered Documents window whose file name starts with
+# $name, if the window opens within $seconds: selects its row and presses Open,
+# then waits until Fusion's title names the document. Returns the window's
+# entries ("file name | saved at") and the one it opened, if any.
+function Open-Recovery([string]$name, [int]$seconds) {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $A = [System.Windows.Automation.AutomationElement]
+    $scope = [System.Windows.Automation.TreeScope]::Descendants
+    $res = [ordered]@{ entries = @(); opened = $null }
+    $t = Get-Date
+    $dlg = $null
+    while (-not $dlg -and ((Get-Date) - $t).TotalSeconds -lt $seconds) {
+        $p = Get-Process Fusion360 -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $p) { return $res }
+        $c1 = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $p.Id)
+        $c2 = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty,
+            'QTApplication.QTFileRecovery')
+        $dlg = $A::RootElement.FindFirst($scope, (New-Object System.Windows.Automation.AndCondition($c1, $c2)))
+        if (-not $dlg) { Start-Sleep 2 }
+    }
+    if (-not $dlg) { return $res }
+    # the list's cells, row by row: file name, saved at, hub
+    $cells = @($dlg.FindAll($scope, (New-Object System.Windows.Automation.PropertyCondition(
+        $A::ControlTypeProperty, [System.Windows.Automation.ControlType]::DataItem))))
+    $rows = @()
+    for ($i = 0; $i + 1 -lt $cells.Count; $i += 3) {
+        $rows += ,@($cells[$i], $cells[$i + 1].Current.Name)
+        $res.entries += ('{0} | {1}' -f $cells[$i].Current.Name, $cells[$i + 1].Current.Name)
+    }
+    $row = $rows | Where-Object { $_[0].Current.Name.StartsWith($name) } | Select-Object -First 1
+    if (-not $row) { return $res }
+    $row[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 500
+    $open = $dlg.FindFirst($scope, (New-Object System.Windows.Automation.PropertyCondition(
+        $A::AutomationIdProperty, 'QTApplication.QTFileRecovery.Content.Actions.OpenButton')))
+    $open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $doc = $row[0].Current.Name -replace '\.f3d$', ''
+    $t = Get-Date
+    while (((Get-Date) - $t).TotalSeconds -lt [Math]::Max($seconds, 90)) {
+        $p = Get-Process Fusion360 -ErrorAction SilentlyContinue |
+            Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if ($p -and $p.MainWindowTitle.StartsWith($doc.Replace(' (~recovered)', ''))) {
+            $res.opened = $p.MainWindowTitle
+            break
+        }
+        Start-Sleep 2
+    }
+    return $res
+}
+
 if ($Status) {
     State | ConvertTo-Json
     exit 0
@@ -102,6 +158,13 @@ if ($Wait) {
     }
     [ordered]@{ result = $result; seconds = [int]((Get-Date) - $t0).TotalSeconds; state = State } | ConvertTo-Json
     if ($result -ne 'done') { exit 1 }
+    exit 0
+}
+
+if ($Recover -and (Get-Process Fusion360 -ErrorAction SilentlyContinue) -and -not $Stop) {
+    $r = Open-Recovery $Recover $TimeoutS
+    $r | ConvertTo-Json -Depth 3
+    if (-not $r.opened) { exit 1 }
     exit 0
 }
 
@@ -174,6 +237,9 @@ while (((Get-Date) - $t0).TotalSeconds -lt $TimeoutS) {
     $last = $title
 }
 $out.started = $ready
+if ($ready -and $Recover) {
+    $out.recovered = Open-Recovery $Recover 60
+}
 if ($ready -and $CloseRecovery) {
     # the window opens only when entries are left, a few seconds after the title settles
     $out.recovery_closed = Close-Recovery $(if ($out.kept.Count) { 60 } else { 10 })
