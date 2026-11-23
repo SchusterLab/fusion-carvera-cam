@@ -63,11 +63,73 @@ So a program never calls another tool by one of those three numbers, which the o
 
 A tool with a 6 mm shank (the 6 mm end mill and the 6 mm ball end mill) does not fit the tool changer, so the operator puts it in by hand: it takes a slot from T7 up, after the tools that do fit, and each setup runs every such tool in one block, as early as the operations it follows allow, so that the operator is at the machine for the change. The run order counts a change to or from one as 100 changes (`MANUAL_CHANGE`).
 
-**Roughing with the 6 mm end mill** (`rough: 6`). It roughs the face, every pocket and window, and the slopes first, ramping in on a helix down to 0.6 mm across, not down the 3.175 mm entry holes, which are narrower than it. The pockets and windows it clears with a 2D adaptive, a 0.6 mm optimal load at up to 12 mm per depth; a pass that comes out empty, for want of room for its helix, is suppressed, and T2 cuts that feature whole. Each floor with only an outer loop is pocketed inside that loop, since Fusion's pocket selection runs the tool past an edge that drops into a deeper pocket. A floor too narrow for its smallest helix is left to T2. T2's rough pockets and window stages then clear only what it left, by rest machining from its 6 mm diameter; an empty one is suppressed. Its slope clearing takes a 1 mm optimal load and a 2 mm stepdown. The outline cut stays with T2, since its slot's width sets the tabs.
+With `rough: 6`, the 6 mm end mill roughs ahead of T2 (see "Roughing with the 6 mm end mill").
+
+When the 1/8″-shank tools of both setups need more than the tool changer's six slots, the setups share slots (`_shared_slots`).
+A tool both setups use keeps one slot for both.
+The tools only the top setup uses take the slots after those, and the tools only the bottom setup uses take the same slots again, so the operator swaps them at the flip.
 
 With the lab's operation order (see below), that usually puts the small end mills first, then the drills, the thread mills and the chamfering bit. A drill that pre-drills a hole a small end mill bores (step 3), or drills a hole that opens in a pocket floor (step 5), runs earlier and so takes its slot ahead of the small end mills.
 
 T2 roughs every feature in steps; T3, a fresh tool of the same kind, then runs each roughing operation again at full depth in one pass, which cleans the walls. The rough pockets leave 0.2 mm on their floors, which T3's pass takes off.
+
+## Roughing with the 6 mm end mill
+
+With `rough: 6`, Makera's 6 × 17 mm Spiral O metal end mill clears most of the copper before T2 starts, and T2 then cuts only the corners it leaves.
+The price is the collet: the 6 mm end mill needs a 6 mm collet, and every other tool needs the 3.175 mm one, so each setup has a change by hand to 6 mm and back.
+On the 78 × 130 × 15.9 mm portaPLUTO midplate, cut from 200 × 152 mm stock with snip-off tabs (see "Holding tabs"), the top and bottom programs take 614 min together.
+
+**The block.** All of a setup's operations with a 6 mm shank tool run in one block, as early as the run order allows (see "Run order"), so that the operator changes the collet once each way.
+In the top setup the block runs in this order:
+
+1. "Outline (6 mm)", from the stock's top down to the tab band. A pocket floor open to the side of the part then opens into the outline's slot before anything cuts it.
+2. "Face", a 2D adaptive at a 3 mm optimal load, half the end mill's width. The face is under 1 mm deep, so the end mill takes a much wider cut than in the pockets. The midplate's top face took 92 min at the pockets' 0.6 mm, 47 min at 1.2 mm and 19 min at 3 mm, and T2 took 70 min.
+3. "Pockets open (6 mm)", the floors open to the side.
+4. "Pockets (6 mm)", the closed floors.
+5. "Window through (6 mm)", the windows, through the part in one operation. Without a bottom setup the windows get a 6 mm pass per stage instead (see "The windows" below).
+
+The slopes' rough clearing, and with `ball: 6` the ball end mill's passes, join the block in the setup that has the slopes.
+The drills of holes that open on a step come right after the block (see "Operation order"), and then the 1/8″-shank tools.
+
+**Entering.** The 6 mm end mill enters by a helix of its own, with no pre-drilled hole, so T1 drills no entry hole for a floor or window the 6 mm end mill cuts first.
+Nor does T1 drill one where a floor's entry lies over a window or floor that the 6 mm end mill cuts first: the column there is already empty, and on the midplate the drill cut only air at a 2 mm floor's entry over a window.
+The 3.175 mm end mill still enters at that point.
+Its pocket passes start at the stock's top, even for a deeper floor.
+A helix starts with a rapid down to 0.5 mm above the pass's top height.
+Starting at a deeper floor's own top height, that rapid went into copper the pass for the floor above had not yet cut.
+
+**The closed floors** are cleared by a 2D adaptive at a 0.6 mm optimal load, a tenth of the end mill's width, and up to 3 mm deep at a time.
+Every adaptive of the 6 mm end mill steps down at most 3 mm, the floors open to the side and the slopes' rough clearing too.
+At 12 mm a step the midplate's window took about three times as much copper per millimetre of travel as its floors open to the side did at 3 mm, and the lab judged even that 3 mm cut aggressive.
+The 3 mm steps took the two programs from 469 min to 614 min.
+Two of Fusion's defaults are changed:
+- The minimum cutting radius is 0, not a tenth of the tool's width: the default left thin walls of copper standing in corners whose radius is close to the tool's, and the chamfering bit later ran into them.
+- Open-pocket detection is off: with it on, Fusion took some edges for open and entered at rapid from outside them.
+
+Each floor with only an outer loop is pocketed inside that loop, since Fusion's pocket selection runs the tool past an edge that drops into a deeper pocket.
+A floor gets a 6 mm pass only where the end mill has its radius plus 1.5 mm of room round the floor's entry point, all the way up (`ROOM_6MM`): Fusion's adaptive left out a floor with 3.97 mm of room there, and cut one with 16.6 mm.
+That room is 4.5 mm, and a window gets a 6 mm pass only if half its narrower side is at least that.
+
+**Floors open to the side** are cleared by a 3D adaptive, after the outline cut.
+It takes its stock from the operations before it, so it knows the outline cut's slot beside the opening and the copper beyond it, and it enters by a helix.
+Its centre stays inside the floor's outline, so its edge goes 3 mm into the slot and cuts the corners where walls meet the opening.
+Fusion's 2D adaptive took the slot for room, and went down into the copper beyond it at rapid.
+
+**The windows.** With a bottom setup, the top setup's 6 mm end mill cuts each window through the part in one operation, 3 mm at a time, 0.5 mm past the part's bottom into the stock below it, which the bottom setup faces off.
+It does so only where its 17 mm flute reaches that deep.
+Otherwise, and with one setup, it cuts each stage of a window that T1 drills in stages (see "Entry holes"), with a 2D adaptive per stage.
+
+**What T2 cuts after it.** T2's rough pockets become 2D adaptives too, at a 0.3 mm optimal load and up to 6 mm deep at a time, with the same minimum cutting radius and open-pocket settings.
+They cut by rest machining, which in Fusion goes by an earlier tool's diameter, not by the stock the earlier operations left.
+So they rest from a tool wider than the 6 mm end mill: 7.5 mm on the floors and 6.5 mm in the windows.
+Resting from 6 mm, they treated some corners the 6 mm end mill had not reached as already cut, and left copper there.
+A rest pass enters by a helix with no pre-drilled hole, since the 6 mm end mill has emptied the floor.
+A window's rest pass retracts between corners (`keepToolDown` off): with the tool kept down, Fusion's links between corners made one such pass take 40 min.
+The floors the 6 mm end mill could not enter get a pass of their own, "Pockets (whole)", a plain 2D pocket down T1's entry holes: an adaptive there once went down into copper at rapid.
+When a 6 mm pass comes out empty, `generate` suppresses it, and its T2 pass cuts the feature whole, without rest machining.
+
+**The slopes.** The 6 mm end mill takes the slopes' 3D adaptive clearing over from T2, at the pockets' load and stepdown, with Fusion's fine stepdowns 1 mm apart, so the ball end mill takes off terraces up to 1 mm high.
+On the midplate's slope that took 24 min, against 162 min with T2's settings.
 
 ## Setups
 
@@ -162,6 +224,21 @@ With stock of the part's size, or stock that holds the part by its sides, there 
 A drill only cuts what the end mill cannot cut first: the main entry hole is drilled from the stock top because the first end mill cut enters through it, and every other hole waits until the end mill has cleared the stock above it.
 This saves wear on the drills.
 
+A drill never starts on copper that is not flat, since it would walk.
+So a hole that opens on a step, such as one on a pocket's edge, half on the face and half on the floor, is drilled before any cut round it, while the copper there is flat.
+The drill runs at the last moment the copper round the hole is still flat, when it is as low as it gets, so the drill cuts no more than it must:
+- with `rough: 6`, just after the 6 mm end mill's block, so that the operator changes the collet from 6 mm to 3.175 mm once, for the drill and T2 alike;
+- otherwise, just after the face.
+
+A drill whose holes all open in a full circle on one level face keeps its place in the steps above.
+When one of a drill's holes opens on a step, the drill moves with all its holes, so its tool is changed in once.
+On the portaPLUTO midplate an M3 hole sits in a corner of a 2 mm pocket that the 6 mm end mill cannot reach, so the copper round it is still flat after the 6 mm block; T2's rest pass, which cuts that corner, runs after the drill.
+`build` does not check that the 6 mm end mill leaves such a hole's copper flat, so look at it in the simulation.
+A hole that opens on a step lying wholly below the face, inside a pocket, is not moved; `build` warns about it instead.
+
+A boss standing in a deeper pocket's floor is not pocketed inside its own outline. Pocketed that way, each of its rounded corners tighter than the end mill kept copper from the boss's top up to the face.
+Instead, "Pockets to <depth>" pockets the deeper pocket inside its outer loop down to the boss's top, and the deeper pocket's own pass then mills round the boss.
+
 The face is finished last because facing raises fewer burrs than side milling and thread milling, so the last cut across the face removes the burrs the earlier cuts left on it.
 The generator keeps track of the stock's highest point in each setup, which is where the latest facing pocket left the stock: the stock top until the rough face, 0.2 mm above the face until the finishing face, and the face after it.
 Every operation that would start at the face or above it starts at that point instead, so its first pass cuts the stock that is there and no air above it:
@@ -205,14 +282,17 @@ Across the jaws the stock lies against the fixed jaw, and its front side, wherev
 
 A face neither level nor upright that the chamfering bit does not cut (a chamfer at another angle than 45°, or wider than 1.4375 mm) is cut in two operations, after the finishing passes and before the deburrs:
 
-- "Slopes (rough)": a 3D adaptive clearing with T2, the 3.175 mm end mill, bounded by the slopes' outer loops, the tool's edge allowed out to the loop and its centre past it, leaving 0.2 mm, with a 0.5 mm optimal load and a 1 mm maximum stepdown.
+- "Slopes (rough)": a 3D adaptive clearing with T2, the 3.175 mm end mill (with `rough: 6`, the 6 mm end mill at its own settings), bounded by the slopes' outer loops, the tool's edge allowed out to the loop and its centre past it, leaving 0.2 mm, with a 0.5 mm optimal load and a 1 mm maximum stepdown.
 - "Slopes": parallel passes of the ball end mill (`ball`: Makera Metal - 3.175*10mm, 0.2 mm apart, by default; Makera Ball Endmill Metal - 6*18mm, 0.35 mm apart, with `ball: 6`), leaving scallops about 3 and 5 µm high. The ball's centre stays within the slopes' outer loops, offset by the outline cut's width less the ball's radius and less 1 mm, since Fusion's passes run up to 0.81 mm past their boundary: so where a slope runs out to the outline, the ball stays inside the outline cut's slot, and does not cut the tabs or the stock beyond it.
+
+`ball_stepover` sets the passes' spacing, up to half the ball's width: wider passes take less time and leave higher scallops, and `build` warns with their height.
+On the portaPLUTO midplate's 885 mm² slope, the 6 mm ball at 0.85 mm leaves scallops about 30 µm high.
 
 The ball end mills take the Spiral O end mills' Copper rule: 6000 rpm, 200 mm/min.
 
 ## Entry holes
 
-The end mill never ramps or plunges into solid metal.
+The 3.175 mm end mill never ramps or plunges into solid metal; only the 6 mm end mill helixes in (see "Roughing with the 6 mm end mill").
 It enters every cut through a hole the T1 drill (3.175 mm, the end mill's diameter) makes first, at points kept in a sketch:
 
 - **The main entry**, just outside the outline at the edge of a tab, one tool radius out, so the end mill's centre sits on the outline's toolpath. T1 drills it through the whole stock with 0.5 mm breakthrough. Both facing pockets and both outline contours enter there.
@@ -237,8 +317,10 @@ The finishing passes still cut each feature in one pass to full depth.
 
 ## Holding tabs
 
-In window machining, the part stays attached to the stock by four bridges ("tabs") until a separate program cuts them.
+In window machining, the part stays attached to the stock by four bridges ("tabs") until a separate program cuts them, or by eight on a part whose longer side is 100 mm or more (`TABS_8_FROM`; `tabs` sets the number).
+With `rough: 6` there is no tab program: the 6 mm end mill's outline leaves Fusion's own tabs, usually snip-off tabs (see "Snip-off tabs" below).
 They sit on straight or arc edges of the outline, one at the middle of each, 5 mm wide along the outline: of the sets of four edges spread most evenly round the outline (their middles' spacing within a tenth of a quarter of the outline's length counts as even), the one with the longest edges. The four longest edges alone can all lie on one side, as on an octagon whose sides are about the same length.
+No tab sits beside a sloped face where the part has enough other edges: on the portaPLUTO midplate the slope's passes cut 2.5 mm into a tab on the corner the slope runs out at.
 The tab band is 1 mm thick (0.4 × the part's thickness for parts under 2.5 mm) and is centred on the plane halfway between the part's top and bottom.
 With one setup the band sits on the part's bottom face instead, since the top setup cuts everything, the tabs included.
 A pocket open to the side of the part is reached sideways at its own depth, from the outline cut beside it, which goes down only to the band, so the band moves to the nearest height clear of every such opening (with one setup, the lowest). Where no height is clear of them all, it needs to be clear only of the openings that come within an end mill's width of a tab.
@@ -257,6 +339,35 @@ The corner chains and tab spans are curves in the `carvera-cam` sketch; the gene
 The heights above are set from the first tab's top and bottom faces (Fusion's "Selection" height), with 0.5 mm offsets past the band: the top setup's outline stops at the tab's top face, the bottom setup's at its bottom face, and the tab entry holes, the outline between tabs and the tab cut run between the two.
 Fusion reads such a height when it is set, not when the tabs change: to move the tabs, run `build` again with a new `tab_z` or `tab_width`.
 
+### Snip-off tabs
+
+With `rough: 6`, two setups, an outline cut and at least 0.3 mm of stock below the part, the tabs stay in the stock below the part, and the operator snips them.
+The bottom setup then clamps the part alone and faces their stubs off with the rest of that stock.
+There is no `_tabs` program and no hot glue.
+With `snip_tabs: false`, or without those conditions, the 6 mm end mill's outline leaves Fusion's tabs in the tab band instead, and the operator cuts them by hand after the bottom program.
+
+The top setup cuts the outline twice with the 6 mm end mill, both times as a 2D contour that ramps down along the outline at 0.6 mm a lap:
+- "Outline (6 mm)" runs first, from the stock's top down to the top of the tab band.
+- "Outline through (6 mm)" runs last, from the band down through the stock to the stock's bottom face. It leaves Fusion's own tabs (the contour's tab feature) at the tabs' centres, as tall as the stock below the part. Running last keeps the part held by the whole stock below it through every other cut of the top setup.
+
+The 6 mm end mill cuts the outline through because the 3.175 mm end mill's 12 mm flute does not reach through 15.9 mm stock.
+The 0.6 mm a lap is twice the preset's stepdown: a contour ramps a whole lap down to each depth and then cuts a lap there, and at 0.3 mm the two contours took 215 min on the midplate.
+
+The outline's inside corners tighter than the 6 mm end mill's radius, such as the midplate notch's R1.6 corners, get "Outline corners": T2's 2D contour by rest machining from 6.5 mm, retracting between corners.
+Each setup's "Outline corners" runs just before its first deburr. Run after it, as it once did in the top setup, it left the deburr chamfering those corners while they still had the 6 mm end mill's radius, not the design's.
+The top setup's goes down to the tab band, where "Outline (6 mm)" has opened the slot by then, and no deeper than T2's flute reaches, less 0.5 mm.
+The bottom setup's cuts the rest, 0.5 mm into what the top cut; `build` warns if that is deeper than T2's flute reaches.
+
+After the top program, the operator snips the tabs and takes the part out of the stock.
+For the bottom program the vise grips the part by its two faces square to the design's X axis, its long sides on the midplate (`_vise_matrices_x` places the modelled vise there), and the operator sets the origin on the part's corner.
+`build` prints these steps among its warnings, as a reminder for the operator.
+
+The bottom setup's stock is the part as the top setup left it, which `bottom_stock` takes from the top setup's simulation (see simulation.md, "Snip-off tabs").
+
+A window the 6 mm end mill has no room for is milled by T2 half from each side, split where T2's flute stops reaching from the top (`split_windows`), since T2 does not reach through the part either.
+
+`check_cam.py` does not know snip-off tabs yet, and reports them under rules TB1 and E4 (rules.md, "Where the rules come from").
+
 ## Operation parameters
 
 Feeds, speeds and stepdowns come from the tool preset; the operations set only the following.
@@ -265,7 +376,8 @@ Every operation, drills included, has its feed height 1 mm above its top height,
 
 | Operation | Parameters |
 |---|---|
-| 2D pocket | tolerance 0.01 mm (at the lab's 0.1 mm, Fusion refuses an entry hole with less than about 0.5 mm of room round the end mill), stepover 0.6 × tool diameter, compensation left, no stock to leave, `predrill` ramp at the entry holes; floors selected as pocket faces, shelves as the closed opening above them (one counter-clockwise chain per opening); the rough facing pocket starts at the stock top, the finishing one 0.2 mm above the face, and the roughing pass leaves 0.2 mm on the face (axial stock to leave 0.2 mm, radial 0). The rough pockets leave 0.2 mm on their floors in the same way, and the finishing pocket takes it off. It selects a planar patch filling the part's outline at that face (`carvera-cam faces` component), not the face itself: a pocket on the face goes round the face's openings and leaves the stock above them uncut, while the patch has no holes and, taken from the larger of the top and bottom outlines, also covers a pocket open to the side. The patch reaches 3.23 mm past the outline: the end mill's diameter, plus the 0.05 mm of room Fusion wants round the main entry hole, which is the outline cut's and sits one radius outside the outline. The pocket selects the patch's outer edge, not the patch: a selected face has nothing walling it in, so Fusion takes it for an open pocket and runs the tool past its edge, so the face also clears the stock the outline cut comes down through, one end mill wide outside the part. The finishing face selects a second patch that stops at the outline, since by then the outline cut has cleared the stock past it. It selects that patch as a pocket face, so the tool may run past the outline, and it enters at the main entry hole like the rough face. No pocket helixes or ramps into copper: each enters at a pre-drilled hole |
+| 2D pocket | tolerance 0.01 mm (at the lab's 0.1 mm, Fusion refuses an entry hole with less than about 0.5 mm of room round the end mill), stepover 0.6 × tool diameter, compensation left, no stock to leave, `predrill` ramp at the entry holes; floors selected as pocket faces, shelves as the closed opening above them (one counter-clockwise chain per opening); the rough facing pocket starts at the stock top, the finishing one 0.2 mm above the face, and the roughing pass leaves 0.2 mm on the face (axial stock to leave 0.2 mm, radial 0). The rough pockets leave 0.2 mm on their floors in the same way, and the finishing pocket takes it off. It selects a planar patch filling the part's outline at that face (`carvera-cam faces` component), not the face itself: a pocket on the face goes round the face's openings and leaves the stock above them uncut, while the patch has no holes and, taken from the larger of the top and bottom outlines, also covers a pocket open to the side. The patch reaches 3.23 mm past the outline: the end mill's diameter, plus the 0.05 mm of room Fusion wants round the main entry hole, which is the outline cut's and sits one radius outside the outline. The pocket selects the patch's outer edge, not the patch: a selected face has nothing walling it in, so Fusion takes it for an open pocket and runs the tool past its edge, so the face also clears the stock the outline cut comes down through, one end mill wide outside the part. The finishing face selects a second patch that stops at the outline, since by then the outline cut has cleared the stock past it. It selects that patch as a pocket face, so the tool may run past the outline, and it enters at the main entry hole like the rough face. No 3.175 mm end mill's pocket helixes or ramps into copper: each enters at a pre-drilled hole |
+| 2D adaptive (`rough: 6`) | the 6 mm end mill's: 0.6 mm optimal load (3 mm on the face), up to 3 mm deep at a time, helix ramp, no pre-drilled hole; T2's after it: 0.3 mm optimal load, up to 6 mm deep, `predrill` ramp, or a helix on a rest pass; both with minimum cutting radius 0 and open-pocket detection off (see "Roughing with the 6 mm end mill") |
 | 2D contour | tolerance 0.01 mm, compensation left, two finishing stepovers, no ramp, no stock to leave; a closed contour enters at its entry hole. A contour along a path sketched for the tool's centre (a slot's centreline, a pass in a pocket open to the side) has compensation off |
 | Drill | chip breaking - partial retract cycle, 0.1 mm pecking depth, 1 mm accumulated pecking depth, 0.1 mm chip break; through holes break through 0.5 mm with the drill tip past the bottom; blind holes are drilled with the tip through the bottom too, so they are full diameter to it, and the point goes its length deeper. `build` warns about each blind hole with no modelled point, or one whose modelled point angle differs from the drill's, and asks for the point to be modelled; a hole whose modelled point matches the drill (within 0.5°) raises no warning. A blind hole's pre-drill for the 3.175 mm end mill, which bores or pockets it, goes 0.37 mm below its floor, until the drill's cone is half the end mill wide there, as a pocket's entry hole does: the end mill plunges to the floor, and enters copper only down a hole at least half its width (rule TH4); that leaves a dimple 1.59 mm across in the floor, which `build` warns about. The exception is a narrower hole below it (a counterbore): there the point goes on down until the drill's cone meets the floor at the lower hole's edge (0.51 mm below the floor over a 2.2 mm hole), or the bottom of a blind lower hole if that comes first, and the tip goes through when the lower hole is as wide as the drill. The pre-drill is then as wide as it can be without marking the floor |
 | Bore | a hole whose rough bore would take more than two 0.3 mm passes is pocketed instead, rough and finish (Operation order, steps 4 and 9), unless it has no flat face round its rim, or a blind one no flat bottom, for the pocket to select; climb, tolerance 0.01 mm, the rough bore at stepover 0.3 mm with enough passes to reach the wall, the finishing bore one pass at the wall (multiple passes off); through holes go 0.5 mm past the bottom; in a blind hole the rough bore stops 0.2 mm above the floor (a bore has no axial stock to leave, so its bottom height is raised) and the finishing bore takes it off; a rough bore of a hole that opens in a pocket or counterbore floor starts 0.2 mm above the hole top, on the floor the rough cut left, so that its entries never plunge through that allowance; a hole too narrow for the 3.175 mm end mill is bored by a small end mill at stepover 0.2 mm, two stepovers, with no finishing bore (Operation order, step 6) |

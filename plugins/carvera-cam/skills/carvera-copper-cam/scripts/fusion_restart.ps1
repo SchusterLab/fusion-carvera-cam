@@ -7,6 +7,15 @@ responds, its CPU seconds and memory, and whether a "Fusion Error Report" window
 CPU seconds climb) from a stopped one; a window that does not respond only means
 that a script or a toolpath is still running.
 
+With -Wait <file>, it watches a long call: it waits until the call's log file
+appears and prints "done", or until Fusion is gone or its error report opens and
+prints "crashed", or for -TimeoutS seconds and prints "timeout" (a hang or a long
+call: check -Status twice). It exits with 0 on "done" and 1 otherwise.
+
+With -CloseRecovery alone, it presses Close on the Recovered Documents window of a
+running Fusion, if one is open within -TimeoutS seconds (that window blocks every
+MCP call). Closing it keeps the recovery files; it opens again at the next start.
+
 Otherwise it
   1. with -Stop, stops a Fusion that is still running (a hang: unsaved documents
      are lost apart from their crash recovery);
@@ -20,15 +29,22 @@ Otherwise it
      webdeploy folder fails with "Configuration file ... is missing or incomplete");
   5. waits until Fusion's window responds and its title, past "Initializing" and
      "Loading additional modules", stays the same for 5 s;
+  6. with -CloseRecovery, closes the Recovered Documents window, which opens for
+     the entries it kept;
 and prints the result as JSON. It exits with 1 if Fusion has not started within
 -TimeoutS seconds, or if it is still running and -Stop was not given.
 
   powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -Status
-  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 [-Stop] [-Throwaway <id>,<id>] [-TimeoutS 300]
+  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -Wait <log file> [-TimeoutS 600]
+  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -CloseRecovery [-TimeoutS 60]
+  powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 [-Stop] [-Throwaway <id>,<id>] [-CloseRecovery] [-TimeoutS 300]
 #>
-param([switch]$Status, [switch]$Stop, [string[]]$Throwaway = @(), [int]$TimeoutS = 300)
+param([switch]$Status, [string]$Wait = '', [switch]$Stop, [string[]]$Throwaway = @(),
+      [switch]$CloseRecovery, [int]$TimeoutS = 300)
 $ErrorActionPreference = 'Stop'
 $t0 = Get-Date
+# run with -File, "-Throwaway a,b" arrives as the one string "a,b"
+$Throwaway = @($Throwaway | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function State {
     $p = Get-Process Fusion360 -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -42,8 +58,54 @@ function State {
     }
 }
 
+# presses Close on the Recovered Documents window (Qt, automation id
+# QTApplication.QTFileRecovery) if it opens within $seconds; true if it did
+function Close-Recovery([int]$seconds) {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $A = [System.Windows.Automation.AutomationElement]
+    $t = Get-Date
+    while (((Get-Date) - $t).TotalSeconds -lt $seconds) {
+        $p = Get-Process Fusion360 -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $p) { return $false }
+        $c1 = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $p.Id)
+        $c2 = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty,
+            'QTApplication.QTFileRecovery.Content.Footer.CloseButton2')
+        $btn = $A::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+            (New-Object System.Windows.Automation.AndCondition($c1, $c2)))
+        if ($btn) {
+            $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            return $true
+        }
+        Start-Sleep 2
+    }
+    return $false
+}
+
 if ($Status) {
     State | ConvertTo-Json
+    exit 0
+}
+
+if ($Wait) {
+    $result = 'timeout'
+    while (((Get-Date) - $t0).TotalSeconds -lt $TimeoutS) {
+        if (Test-Path $Wait) { $result = 'done'; break }
+        $s = State
+        # the log may land just before Fusion goes
+        if (-not $s.running -or $s.error_dialog) {
+            Start-Sleep 2
+            $result = if (Test-Path $Wait) { 'done' } else { 'crashed' }
+            break
+        }
+        Start-Sleep 5
+    }
+    [ordered]@{ result = $result; seconds = [int]((Get-Date) - $t0).TotalSeconds; state = State } | ConvertTo-Json
+    if ($result -ne 'done') { exit 1 }
+    exit 0
+}
+
+if ($CloseRecovery -and (Get-Process Fusion360 -ErrorAction SilentlyContinue) -and -not $Stop) {
+    [ordered]@{ recovery_closed = (Close-Recovery $TimeoutS) } | ConvertTo-Json
     exit 0
 }
 
@@ -110,6 +172,10 @@ while (((Get-Date) - $t0).TotalSeconds -lt $TimeoutS) {
     $last = $title
 }
 $out.started = $ready
+if ($ready -and $CloseRecovery) {
+    # the window opens only when entries are left, a few seconds after the title settles
+    $out.recovery_closed = Close-Recovery $(if ($out.kept.Count) { 60 } else { 10 })
+}
 $out.state = State
 $out.seconds = [int]((Get-Date) - $t0).TotalSeconds
 $out | ConvertTo-Json -Depth 4

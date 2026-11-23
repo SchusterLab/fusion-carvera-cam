@@ -54,6 +54,138 @@ def read_stl(path):
     return [tuple(pts[i:i + 3]) for i in range(0, len(pts) - 2, 3)]
 
 
+def write_stl(path, tris):
+    """Write triangles as a binary STL (normals from the vertex order)."""
+    with open(path, 'wb') as f:
+        f.write(b'carvera-cam'.ljust(80, b' '))
+        f.write(struct.pack('<I', len(tris)))
+        for a, b, c in tris:
+            u = [b[i] - a[i] for i in range(3)]
+            v = [c[i] - a[i] for i in range(3)]
+            n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+            ln = math.sqrt(sum(x * x for x in n)) or 1.0
+            f.write(struct.pack('<12fH', *(x / ln for x in n), *a, *b, *c, 0))
+
+
+def _clip_half(tris, axis, value, keep_below):
+    """The closed mesh `tris` cut by the plane coordinate[axis] = value, the
+    side below it (keep_below) or above it kept, and the cut capped, so that
+    the mesh stays closed."""
+    eps = 1e-9
+    sign = 1.0 if keep_below else -1.0
+
+    def d(p):  # > 0 on the side cut away
+        return sign * (p[axis] - value)
+
+    def cross(p, q):
+        dp, dq = d(p), d(q)
+        t = dp / (dp - dq)
+        return tuple(p[i] + (q[i] - p[i]) * t for i in range(3))
+    out, segs = [], []
+    for tri in tris:
+        ds = [d(p) for p in tri]
+        if all(x <= eps for x in ds):
+            out.append(tri)
+            continue
+        if all(x > -eps for x in ds):
+            continue
+        poly, cut = [], []
+        for i in range(3):
+            p, q = tri[i], tri[(i + 1) % 3]
+            if d(p) <= eps:
+                poly.append(p)
+            if (d(p) <= eps) != (d(q) <= eps):
+                x = cross(p, q)
+                poly.append(x)
+                cut.append(x)
+        for k in range(1, len(poly) - 1):
+            out.append((poly[0], poly[k], poly[k + 1]))
+        if len(cut) == 2:
+            segs.append((cut[0], cut[1]))
+    # the caps: chain the cut segments into loops and fan each from its centre
+    key = lambda p: tuple(round(v, 5) for v in p)
+    nxt = {}
+    for p, q in segs:
+        nxt.setdefault(key(p), []).append(q)
+        nxt.setdefault(key(q), []).append(p)
+    used = set()
+    for p0, q0 in segs:
+        if (key(p0), key(q0)) in used:
+            continue
+        loop, prev, cur = [p0], p0, q0
+        used.add((key(p0), key(q0))); used.add((key(q0), key(p0)))
+        while key(cur) != key(p0) and len(loop) < 100000:
+            loop.append(cur)
+            cands = [r for r in nxt.get(key(cur), []) if (key(cur), key(r)) not in used]
+            if not cands:
+                break
+            r = cands[0]
+            used.add((key(cur), key(r))); used.add((key(r), key(cur)))
+            prev, cur = cur, r
+        if len(loop) < 3:
+            continue
+        c = tuple(sum(p[i] for p in loop) / len(loop) for i in range(3))
+        fan = [(c, loop[k], loop[(k + 1) % len(loop)]) for k in range(len(loop))]
+        # facing the side cut away
+        area = [0.0, 0.0, 0.0]
+        for a_, b_, c_ in fan:
+            u = [b_[i] - a_[i] for i in range(3)]
+            v = [c_[i] - a_[i] for i in range(3)]
+            area[0] += u[1] * v[2] - u[2] * v[1]
+            area[1] += u[2] * v[0] - u[0] * v[2]
+            area[2] += u[0] * v[1] - u[1] * v[0]
+        if area[axis] * sign < 0:
+            fan = [(a_, c_, b_) for a_, b_, c_ in fan]
+        out += fan
+    return out
+
+
+def _components(tris):
+    """The mesh's connected pieces (triangles sharing a vertex)."""
+    key = lambda p: tuple(round(v, 5) for v in p)
+    parent = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for t in tris:
+        ks = [key(p) for p in t]
+        for k in ks[1:]:
+            ra, rb = find(ks[0]), find(k)
+            if ra != rb:
+                parent[ra] = rb
+    groups = {}
+    for t in tris:
+        groups.setdefault(find(key(t[0])), []).append(t)
+    return list(groups.values())
+
+
+def clip_to_part(args):
+    """The stock a setup's simulation saved, cut off at the part's box: the
+    part as the operator takes it out of the stock by snipping its tabs.
+
+    args: stock (STL path, mm, the design's frame), out (STL path), box
+    (x0, y0, x1, y1 in mm: the part's footprint), margin (mm, default 0.1:
+    how far out the tabs are cut). It cuts the stock by the box's four sides,
+    caps the cuts, keeps the largest piece, and prints its volume."""
+    tris = read_stl(args['stock'])
+    x0, y0, x1, y1 = args['box']
+    m = float(args.get('margin', 0.1))
+    for axis, value, below in ((0, x0 - m, False), (0, x1 + m, True),
+                               (1, y0 - m, False), (1, y1 + m, True)):
+        tris = _clip_half(tris, axis, value, below)
+    pieces = sorted(_components(tris), key=lambda c: -abs(volume(c)))
+    write_stl(args['out'], pieces[0])
+    res = {'out': args['out'], 'triangles': len(pieces[0]),
+           'volume_mm3': round(volume(pieces[0]), 1),
+           'pieces_dropped': len(pieces) - 1,
+           'bbox_mm': [round(v, 3) for v in sum(bounds(pieces[0]), ())]}
+    print(json.dumps(res))
+    return res
+
+
 def bounds(tris):
     xs = [p[0] for t in tris for p in t]
     ys = [p[1] for t in tris for p in t]

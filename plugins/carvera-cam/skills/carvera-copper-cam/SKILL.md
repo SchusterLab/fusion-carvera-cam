@@ -1,6 +1,6 @@
 ---
 name: carvera-copper-cam
-description: Generate CAM toolpaths in Autodesk Fusion for machining a copper part on SchusterLab's Makera Carvera, following the lab's conventions (Makera and McMaster-Carr tools with the "Copper" preset, the Carvera Community machine and post, a top setup and, when the part needs it, a flipped bottom setup, pre-drilled entry holes, and, when the stock is larger than the part, four holding tabs cut by a separate program), square the corners of sawn stock so that it can be indicated after flipping, and check existing Carvera toolpaths for crash, spindle-stall and tool-wear risks against the lab's rules and by Fusion's simulation, comparing the simulated stock with the part. Use when the user asks to program, CAM, toolpath or machine a part on the Carvera or Makera, in copper or aluminum, to square stock, or to check, review or verify Carvera toolpaths. Needs the Fusion MCP server.
+description: Generate CAM toolpaths in Autodesk Fusion for machining a copper part on SchusterLab's Makera Carvera, following the lab's conventions (Makera and McMaster-Carr tools with the "Copper" preset, the Carvera Community machine and post, a top setup and, when the part needs it, a flipped bottom setup, pre-drilled entry holes, and, when the stock is larger than the part, holding tabs cut by a separate program or snipped off by hand), square the corners of sawn stock so that it can be indicated after flipping, and check existing Carvera toolpaths for crash, spindle-stall and tool-wear risks against the lab's rules and by Fusion's simulation, comparing the simulated stock with the part. Use when the user asks to program, CAM, toolpath or machine a part on the Carvera or Makera, in copper or aluminum, to square stock, or to check, review or verify Carvera toolpaths. Needs the Fusion MCP server.
 ---
 
 # Carvera copper toolpaths
@@ -21,13 +21,15 @@ The stock decides how the part is machined, and `build` works it out from the st
 
 | Stock | How the part is held | Programs, two setups | Programs, one setup |
 |---|---|---|---|
-| larger than the part in both X and Y, by 6.175 mm or more on every side | by four tabs to the stock round it | `_top`, `_bottom`, `_tabs` | `_top`, `_tabs` |
+| larger than the part in both X and Y, by 6.175 mm or more on every side | by tabs to the stock round it | `_top`, `_bottom`, `_tabs` (no `_tabs` with `rough: 6`) | `_top`, `_tabs` |
 | the part's own size along one side, longer along the other, and the part longer than the jaws are wide (95.5 mm) | by its own sides, in the jaws | `_top`, `_bottom` | `_top` |
 | the part's own X and Y size | by its own sides, in the jaws | `_top`, `_bottom` | `_top` |
 
 `build` refuses any other stock.
 
 **Window machining** cuts the part out of larger stock: an outline cut round the part leaves four tabs holding it to the stock, and the last program, `_tabs`, cuts them. Before `_tabs` runs, the operator hot-glues the part to the stock round it, so that the freed part stays put. With two setups the tabs sit at mid-thickness, and with one on the part's bottom face.
+
+**Snip-off tabs** replace the tab program when the 6 mm end mill roughs (`rough: 6`) a part with two setups and at least 0.3 mm of stock below it. The top program ends by cutting the outline through the stock, leaving tabs only in the stock below the part. The operator snips them, and the bottom program holds the part alone, by its X faces, and faces the tabs' stubs off. The programs are `_top` and `_bottom`; [references/conventions.md](references/conventions.md), "Snip-off tabs", has the details.
 
 **Stock that fits the part along one side** holds the part by those sides in the jaws; cuts through the whole stock free its ends first, and there are no tabs.
 
@@ -49,6 +51,8 @@ The stock decides how the part is machined, and `build` works it out from the st
 | `build(args)` | Deletes what an earlier build made (setups ending in `(carvera-cam)`, and the `carvera-cam` sketches and planes), then creates the setups, tools, operations and NC programs. It orders each setup's operations for the fewest tool changes, keeping each one after those it depends on (conventions.md, "Run order"). Does not compute toolpaths. |
 | `generate(args)` | Computes the toolpaths within a time budget and reports each operation's errors, warnings and machining time. |
 | `square(args)` | Models sawn stock with its corners cut square and to size, in a new document, and builds the program that cuts them (see "Squaring the stock"). |
+| `bottom_stock(args)` | With snip-off tabs, makes the part as the top setup's simulation leaves it the bottom setup's stock (see [references/simulation.md](references/simulation.md), "Snip-off tabs"). |
+| `deburr_from_stock(args)` | Leaves out of the deburrs the edges beside copper the simulated stock keeps, which the simulation flags as `Stock+Shoulder` (see the same section). |
 
 `scripts/check_cam.py` has `check(args)`, the toolpath check, and `summary(args)`, which lists each operation's tool, time, cut length, depth, extent and plunge points from the G-code, for comparing two builds.
 
@@ -127,7 +131,7 @@ def run(_context: str):
     })
 ```
 
-Other arguments: `body`, `sides` (1 or 2 setups; by default 2 when the bottom has features to cut, such as pocket floors, holes or the design's chamfers, or stock to face, else 1), `face` (face off the stock above and below the part, default true), `chamfer` (deburr the machined edges: the outer faces', the pocket floors' where walls fall away from them, and those of holes under counterbores; default true; the design's own chamfers are cut either way), `fixture` (model the vise, default true), `tab_width` (default 5 mm), `top` (the design's face to machine first; see "Which face is the top"), `tab_z` (the tab band's centre, in mm, along the design's axis that `top` names), `ball` (the ball end mill that finishes sloped faces, in mm: 3.175, the default, or 6, Makera's "Two Flute Ball Nose Bit for Metal - 6mm"), `finish` (default true; false leaves out the finishing passes, T3's, so that the rough passes cut the faces, floors and walls to size and the next tool takes slot T3), `rough` (3.175, the default, or 6: the 6 mm end mill roughs the face, pockets, windows and slopes first, to save time; see references/conventions.md, "Tool slots"), `tap_drills` (a thread's pre-drill for this part only, by its library description, in place of threads.toml's, such as `{"M2": "1.6*9.7mm Drill"}`), and in `stock`, `y_mode` (default `back`), `y_offset` (default 10 mm) and `bottom`.
+Other arguments: `body`, `sides` (1 or 2 setups; by default 2 when the bottom has features to cut, such as pocket floors, holes or the design's chamfers, or stock to face, else 1), `face` (face off the stock above and below the part, default true), `chamfer` (deburr the machined edges: the outer faces', the pocket floors' where walls fall away from them, and those of holes under counterbores; default true; the design's own chamfers are cut either way), `fixture` (model the vise, default true), `tab_width` (default 5 mm, or 3 mm for snip-off tabs), `top` (the design's face to machine first; see "Which face is the top"), `tab_z` (the tab band's centre, in mm, along the design's axis that `top` names), `ball` (the ball end mill that finishes sloped faces, in mm: 3.175, the default, or 6, Makera's "Two Flute Ball Nose Bit for Metal - 6mm"), `finish` (default true; false leaves out the finishing passes, T3's, so that the rough passes cut the faces, floors and walls to size and the next tool takes slot T3), `ball_stepover` (the ball end mill's pass spacing on sloped faces, in mm: wider is faster and leaves higher scallops; default 0.2 mm for the 3.175 mm ball, 0.35 mm for the 6 mm one), `rough` (3.175, the default, or 6: the 6 mm end mill roughs the outline, face, pockets, windows and slopes first, to save time; see references/conventions.md, "Roughing with the 6 mm end mill"), `snip_tabs` (default true: snip-off tabs where `rough: 6` allows them), `tabs` (the number of holding tabs; default 4, or 8 on a part 100 mm long or more), `tap_drills` (a thread's pre-drill for this part only, by its library description, in place of threads.toml's, such as `{"M2": "1.6*9.7mm Drill"}`), and in `stock`, `y_mode` (default `back`), `y_offset` (default 10 mm), `x_mode` (`left`, `right` or the default `center`), `x_offset` (default 10 mm), `bottom` and `origin` (the top setup's origin corner, default `top 2`).
 `bottom` is the stock left below the part, in mm; the default centres the part in the stock's thickness with two setups, and is 0 with one.
 With two setups, it sets how long the top program runs before the operator flips the stock: more stock below the part moves facing time from the top program to the bottom one.
 `build` prints the machining strategy (`strategy`: the number of `sides`, whether there is an `outline` cut with tabs, and whether the vise holds the part by its sides while `ends` cuts free its ends), whether it turned the part a quarter (`quarter_turned`), the tool slots, the operations, the tab layout, the number of pocket entry holes and any warnings; it takes about 10 seconds.
@@ -188,6 +192,7 @@ To compare a build with an earlier one, as after a change to the skill, `check_c
 
 Always do this step, without asking, unless the user asks to skip it.
 In the user's document, once its toolpaths pass both checks, follow [references/simulation.md](references/simulation.md): simulate each setup on its own with the machine and read the issues Fusion flags, then simulate all the setups together, save the stock they leave, and compare it with the part (that simulation's issues are ignored: with several setups, Fusion's collision checks are wrong).
+With snip-off tabs, simulate the top setup, give its stock to the bottom setup with `bottom_stock`, generate again, and then simulate the bottom setup, as simulation.md's "Snip-off tabs" says.
 Every issue, and every difference between the stock and the part that is not by design (that table lists those), needs attention before the program is used: compare it with the two checks' findings, and fix the toolpath or the skill.
 This step needs Windows, where `sim_ui.ps1` runs; elsewhere, ask the user to run Fusion's simulation with collision checking on each setup.
 
@@ -195,8 +200,8 @@ This step needs Windows, where `sim_ui.ps1` runs; elsewhere, ask the user to run
 
 Report to the user, plainly:
 
-- the tool list by slot (T1, T2, …), and which slots need a manual tool change;
-- the `.cnc` files `generate` last posted, with their paths, and the NC programs' order on the machine: run `_top`; with two setups, flip the part and run `_bottom`; in window machining, hot-glue the part to the stock round it, then run `_tabs` last, which cuts the four tabs and frees the part (in Fusion they are named `<user>_<part>_top (carvera-cam)` and so on; the files they write are `<user>_<part>_top.cnc` and so on);
+- the tool list by slot (T1, T2, …), which slots need a manual tool change, and where in each program the collet changes between 6 mm and 3.175 mm;
+- the `.cnc` files `generate` last posted, with their paths, and the NC programs' order on the machine: run `_top`; with two setups, flip the part and run `_bottom`; in window machining, hot-glue the part to the stock round it, then run `_tabs` last, which cuts the tabs and frees the part; with snip-off tabs, snip the tabs after `_top`, and clamp the part alone by its X faces for `_bottom`, with the origin on its corner (in Fusion they are named `<user>_<part>_top (carvera-cam)` and so on; the files they write are `<user>_<part>_top.cnc` and so on);
 - the total machining time, and that aluminum runs the same programs at 200% feed and spindle override;
 - every warning from `build`, `generate` and the check, and every feature the generator did not machine;
 - what the simulation flagged in each setup, and where the simulated stock differs from the part beyond the differences by design;
@@ -287,6 +292,7 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
 **Long calls.**
 - A call that runs past about a minute times out, but its script goes on running in Fusion, and the next call waits behind it. Send one call at a time, and after a timeout, wait for the script to finish before sending another.
 - A call that keeps Fusion busy much longer can crash it. One call that ran `build` and then `generate` on the sample puck did both. Keep `build`, `generate` and `check` in separate calls, and let `generate` resume over several.
+- Never ask Fusion to generate a toolpath that is still valid: it opens a "No operation needs to be generated" message box, which blocks every later call until someone presses OK. `generate` asks only for toolpaths that are missing or out of date.
 - Don't make Fusion regenerate one operation over and over in a call, as when trying a parameter at several values: one that regenerated three chamfers at nine tip offsets each kept Fusion busy for 45 minutes, until it was stopped. Bound every wait for a toolpath, as `generate` does, and try a few values per call.
 - A call that may run past a minute, such as `build` on a large part, should write what it prints to a file, with `faulthandler` on, so that a crash still leaves the Python line it crashed at:
 
@@ -303,7 +309,8 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
       faulthandler.disable()
   ```
 
-  Then wait for `build.txt` outside Fusion, with a shell loop that also stops when Fusion is gone (`tasklist | grep -i fusion360`).
+  Then wait for `build.txt` outside Fusion with `powershell -ExecutionPolicy Bypass -File fusion_restart.ps1 -Wait <scratch folder>\build.txt`: it prints `done` when the file appears, `crashed` when Fusion is gone or its error report opens, or `timeout`.
+  The file must not exist before the call, or the wait ends at once: give each call's log a new name.
 
 **A failed call.**
 - When a script fails, Fusion undoes what it did. A script that made the document's CAM product and then failed, such as a `build` that stopped on the part's shape, or a call that ran `build` and then failed in code of its own, leaves the document with no working workspace: every later `build` in it fails with "InternalValidationError : pCurrentSession". Close the document without saving and make a new copy.
@@ -318,14 +325,21 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
 2. Restart it with `fusion_restart.ps1 -Throwaway <creationId>,<creationId>`, adding `-Stop` for a Fusion that hangs. It closes the error report, clears the crash-recovery entries of the throwaway copies you name, by the `creationId` you noted when you made each, starts Fusion from its Start-menu shortcut, and waits until it is ready. Otherwise the Recovered Documents window opens on start and blocks every call.
    - It lists every other recovery entry under `kept`, and leaves it. Such an entry may hold the user's own unsaved work: ask the user what to do with it before the next call, since its window blocks every call until someone closes it.
    - The entries are in `%LOCALAPPDATA%\Autodesk\Autodesk Fusion 360\<user id>\CrashRecovery`. `AutoSavedFileList.xml` has one element per document, with its `Name`, its `DocGuid` (the document's `creationId`) and its `RecoveryPath`, a `.backup` file. The documents open in a running Fusion have entries too (`Fusion_PID` is that process's id), and stopping Fusion turns them into recoveries.
+   - Add `-CloseRecovery` to close the Recovered Documents window that then opens for the kept entries; closing it keeps their recovery files. Alone, `-CloseRecovery` closes that window in a running Fusion.
 3. Open the part again, make a new throwaway copy where one was lost, and go on from the step that crashed.
 4. If it was a call that crashed, read the `faulthandler` file it wrote: its first lines name the Python line Fusion crashed at. A crash that comes back at the same line is a bug in the skill: fix it (see "Improving the skill"). It may follow an update: Fusion updates itself when it starts, and the version number (`app.version`) and the `webdeploy` folder in the trace change. Fusion 2706.1.14 crashed with an access violation where `build` set a height's reference geometry, or an open chain of sketch curves, on an operation's input; `build` now sets those on the operation once it is made. To find such a line, log each operation's name to a file before `Builder.make` makes it, and apply a doubtful selection to a throwaway operation one variant at a time, logging each before Fusion runs it.
+5. On the 78 × 130 mm portaPLUTO midplate, Fusion crashed with an access violation in `applyCurveSelections`, at the bottom setup's passes along open pockets' walls, when `build` ran again in a document that already had a build. Each time, `build` in a fresh copy of the part ran through, so build a large part in a fresh copy: import the part again (`importManager.importToNewDocument`) rather than build twice in one document.
 
 **API facts the skill relies on.**
 - A Part design holds only one component, so `build` switches it to Hybrid (`design.designIntent`).
 - Each setup shows or hides the machine through `setup.visibilityManager` (`machineVisible`, `machineBaseVisible`); hidden, it stays the setup's machine.
 - A new 2D pocket keeps a 0.2 mm `maximumStepdown` even with the tool's stepdown in use; set it to `tool_stepdown`.
 - A 2D pocket's rest machining (`useRestMachining`) goes by an earlier tool's diameter, not by the stock earlier operations left. It cannot skip stock that is already gone.
+- A 2D contour can rest-machine too (`useRestMachining`), with the same limit. It has no ramp type: `doRamp` ramps down a whole lap along the contour to each depth, which doubles its path.
+- A 2D adaptive's `minimumCuttingRadius` defaults to a tenth of the tool's width, which leaves thin walls of copper in corners near the tool's radius; `build` sets 0. Its `pockets_detectOpenPockets` defaults to true, and then the tool enters an edge Fusion takes for open from outside, at rapid; `build` sets false.
+- A 3D adaptive whose stock is the rest from earlier operations knows the stock they leave, such as the outline cut's slot, where the 2D adaptive does not.
+- A setup's stock can be a mesh body: `job_stockMode` `'solid'` with the body in `job_stockSolid`. `bottom_stock` imports the mesh through a base feature.
+- On a body turned by the `carvera-cam turn` Move feature, Fusion 2706.1.17 drilled some documents' hole faces where they were before the turn, mirrored across the part, while every other operation followed the faces. Switching to another document and back fixes it, so `build` does that after a turn; `generate` also drills at sketch points any drill that still misses its faces, and lists it under `adjusted`.
 - A 2D pocket's stock contours (`useStockContours` and the `stockContours` closed chains) limit it to where stock is left; a closed chain inside another one takes its area out. They work with the `predrill` ramp.
 - An operation's feed height defaults to 5 mm above its top height (`feedHeight_offset`), and the tool feeds down from there at the plunge rate. `build` sets 1 mm. Fusion raises the feed height to the ramp clearance height (`rampClearanceHeight`, 2.5 mm by default) plus the vertical lead-in radius, so `build` sets the ramp clearance to 0.5 mm.
 - A script cannot read a pattern feature's `inputEntities`: it fails with "Didn't roll editing feature back". The skill matches patterned faces by radius instead.
@@ -345,6 +359,7 @@ How each feature is cut is in [references/conventions.md](references/conventions
 - **Pockets open to the side:** a pass `build` cannot make is left out; tell the user where copper stays, as the simulated stock shows. In stock of the part's own size, `build` refuses a pocket open to a side the vise grips.
 - **The stock:** stock of the part's own size needs a part whose outline is that rectangle, and stock that fits along one side a part longer than the jaws' 95.5 mm the other way, with straight sides where they grip. The tabs follow the largest outer loop of any level face, so a part wider than that, such as one whose widest part is a sloped wall, gets a warning.
 - **What nothing checks but the simulation:** the stock against the machine's frame. The stock's X size runs along the machine's Y axis, which the bed moves on, so a cut near one end of a long bar moves its other end far out: end cuts 100 mm from a 300 mm bar's middle brought its far end into the frame (`Base+Stock` in the simulation).
+- **Roughing with the 6 mm end mill:** the rule check reports three kinds of finding there by design, under E1, E4 and TB1 ([references/rules.md](references/rules.md)), and nothing but the simulation shows whether a hole drilled after the 6 mm end mill's block still starts on flat copper.
 - **What nothing checks at all:** that the toolpaths stay within the machine's travel, since the machine model sets no limits on its axes; the review compares each setup's span with the travel by eye.
 
 ## Re-learning the conventions

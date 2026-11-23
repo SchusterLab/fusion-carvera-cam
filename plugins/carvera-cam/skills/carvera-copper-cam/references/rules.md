@@ -21,6 +21,11 @@ Most thresholds sit at or just above the value the lab's operations use, so a fi
 Where a rule also flags some of the lab's own operations, its evidence says how many.
 Rule ids keep the numbers of the list the rules were mined from, so the numbering has gaps.
 
+Three rules do not yet know what `build` makes with `rough: 6` (conventions.md, "Roughing with the 6 mm end mill" and "Snip-off tabs"), and report it by design; those findings need no fix:
+- E1 reports each helix the 6 mm end mill enters by.
+- E4 reports the through cut's plunges after each of Fusion's tabs.
+- TB1 reports the through cut as cutting the tab bodies, which snip-off tabs do not use.
+
 ## How the check reads a toolpath
 
 The check reads each operation's parameters for its feeds, speeds, stepdowns, entry type and drilling cycle.

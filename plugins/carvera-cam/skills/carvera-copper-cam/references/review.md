@@ -20,17 +20,23 @@ The simulation ([simulation.md](simulation.md)) comes after both.
 2. **The order makes sense.**
    `build` orders each setup's operations for the fewest tool changes, keeping each one after the operations it depends on (conventions.md, "Run order"), and no rule checks the order as a whole.
    Drills come before the cuts that enter their holes, the outline cut before anything that enters from its groove, every roughing pass before its finishing pass, the drills in a pocket floor and the slots before the finishing pockets, the deburr last but for the tab cut, and the tab cut last of all, in its own program.
+   With `rough: 6`, each setup runs the 6 mm end mill's block early and in one piece, and the drills of holes that open on a step come right after it; with snip-off tabs, the top setup's through cut comes last instead of a tab program.
 3. **The times are plausible.**
    Facing usually takes the longest.
    An operation that takes many times longer than a similar one, or whose cut length is far longer than its feature needs, often means a toolpath that wanders, such as one that feeds in from the stock's edge.
 4. **The screenshots look right.**
-   With the outline selected, four tabs stand at the outline, and the part sits in the stock where the plan put it, clear of the jaws.
+   With the outline selected, the tabs stand at the outline, four of them or eight on a part 100 mm long or more, and the part sits in the stock where the plan put it, clear of the jaws.
    Each pocket's toolpath fills the pocket.
    With stock that fits along one side, the end cuts run outside the jaws.
    To see the vise, show `carvera-cam vise top` for the screenshot and hide it again after.
 5. **The toolpath stays within the machine's travel.**
    Nothing else checks this: the machine model sets no limits on its axes, so the simulation reports none.
    Compare each setup's `xy_extent` and deepest Z with the Carvera's travel.
+6. **No thin walls of copper stand where a pass ran past a contour.**
+   In the simulated stock, look along bosses' walls, in rounded corners near the tool's radius and at edges that open into the outline cut's slot.
+   A wall of copper left standing there is thin and tall, and the chamfering bit's body runs into it later; the comparison counts it as only a small volume.
+7. **Each drill starts on flat copper.**
+   For a hole on a pocket's edge or a step, play the simulation to its drill and check that the copper round the hole is still level there (conventions.md, "Operation order").
 
 ## When the review finds something
 

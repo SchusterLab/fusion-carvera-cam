@@ -13,6 +13,7 @@ The menu also opens only where Fusion's canvas shows on screen: with another win
 ## Running it
 
 Read the issues from each setup on its own, in run order, and save the stock from all the setups simulated together.
+Snip-off tabs are the exception: there the stock comes from each setup on its own (see "Snip-off tabs").
 With several setups selected, Fusion warns that their work offsets differ, and reports collisions with the vise that each setup's own simulation does not have (on the 30 × 20 × 4 mm test part: 103 errors in the bottom setup together, none alone); those errors touch only the collision checks, so the stock it leaves is right, and its issues are ignored.
 A setup simulated on its own starts from the whole stock, not from what the setups before it left, so its stock has only its own cuts in it; the setups together leave the part as they cut it between them, in one save.
 
@@ -59,6 +60,40 @@ To find where an issue starts, simulate some of a setup's operations alone, from
 An issue that goes away when an earlier operation is left out comes from the stock that operation leaves.
 
 If a call times out while the simulation starts, Fusion has opened a notice that blocks every MCP call; `sim_ui.ps1` closes notices titled "Info" and reports their text, so run it, then go on.
+
+A simulation that hangs can be closed with Escape in Fusion's window, but that leaves Fusion in the Design workspace.
+Switch back with `ui.workspaces.itemById('CAMEnvironment').activate()`.
+If the layout sketch's points have gone invalid after that, run `build` again.
+
+## Snip-off tabs
+
+With snip-off tabs (conventions.md, "Snip-off tabs"), the setups cannot be simulated together.
+The bottom setup holds the part alone, cut out of the stock, while Fusion's simulation keeps the stock round it.
+So the bottom setup's stock is the part as the top setup's simulation leaves it:
+
+1. Simulate the top setup on its own, and save its stock with `sim_ui.ps1 -Stl <scratch>\stock_top.stl`.
+2. Run `bottom_stock` (not read-only): it cuts that stock off at the part's box, imports what is left as a hidden mesh body, `carvera-cam snipped part`, and makes it the bottom setup's stock.
+
+   ```python
+   def run(_context: str):
+       runpy.run_path(SCRIPTS + r'\carvera_cam.py')['bottom_stock']({'stl': r'<scratch>\stock_top.stl'})
+   ```
+
+3. Run `generate` again, since the bottom setup's toolpaths now start from that stock.
+4. Simulate the bottom setup on its own, and save its stock: it is the finished part, to compare with the part's STL.
+
+**Deburrs that rub the stock.** `generate` leaves out of each deburr the edges where the chamfering bit's body would meet copper the cuts leave, from `check_cam.py`'s model of that copper (rule DB4).
+That model misses some copper: on the portaPLUTO midplate, a ledge 0.8 mm wide along a wall, which no end mill reaches, kept copper up to 2.5 mm high, and the simulation flagged the deburr beside it (`Stock+Shoulder`).
+For such a deburr, run `deburr_from_stock` with the comparison's JSON and the deburrs' names: it leaves out the edges within 2.5 mm of a region of copper left, and generates them again.
+
+```python
+def run(_context: str):
+    runpy.run_path(SCRIPTS + r'\carvera_cam.py')['deburr_from_stock']({
+        'compare': r'<scratch>\compare.json',
+        'operations': [['Bottom (carvera-cam)', 'Deburr pocket floors 3 mm']]})
+```
+
+Then run `generate` to post the programs again.
 
 ## Reading the comparison
 

@@ -558,7 +558,11 @@ def _cleared_to(x, y, r, top, milled, other=()):
             u = 0.0 if ll < 1e-12 else max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / ll))
             if math.hypot(qx - ax - u * dx, qy - ay - u * dy) <= rm + 1e-3:
                 cols[i].append((lo, hi))
-    for moves, rm in milled:
+    for item in milled:
+        # (moves, tool radius[, ball]): a ball end mill cuts a point off its
+        # axis only as deep as its sphere reaches there, above its tip
+        moves, rm = item[0], item[1]
+        ball = len(item) > 2 and item[2]
         for m in moves:
             ax, ay, bx, by = m[1], m[2], m[4], m[5]
             if min(ax, bx) > x + r + rm or max(ax, bx) < x - r - rm or \
@@ -571,8 +575,10 @@ def _cleared_to(x, y, r, top, milled, other=()):
                 if mz >= depth[i]:
                     continue
                 u = 0.0 if ll < 1e-12 else max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / ll))
-                if math.hypot(qx - ax - u * dx, qy - ay - u * dy) <= rm + 1e-3:
-                    depth[i] = mz
+                dist = math.hypot(qx - ax - u * dx, qy - ay - u * dy)
+                if dist <= rm + 1e-3:
+                    z = mz + rm - math.sqrt(max(rm * rm - dist * dist, 0.0)) if ball else mz
+                    depth[i] = min(depth[i], z)
     for i, cs in enumerate(cols):
         # down through the columns that join what is already cleared
         moved = True
@@ -628,7 +634,11 @@ def _check_plunges(rep, rule, severity, sn, o, moves, t, holes, milled, to_world
             where = '' if hs == sn else ' (drilled in %s)' % hs
             zpt = pt[0] if pt else None
             cone = pt[1] if len(pt) > 1 else None  # the point's length
-            if e + r > hd / 2 + 0.02:
+            # an end mill wider than the 3.175 mm drill, the 6 mm one, enters
+            # down a hole at least half its width, centred on it, as TH4 asks of
+            # every end mill at a hole's cone; the others down a hole as wide
+            need_r = r / 2 if t['d'] > 3.175 + 0.01 else r
+            if e + need_r > hd / 2 + 0.02:
                 why = ('the %.3g mm hole there%s is too narrow for it, or off its centre by '
                        '%.3f mm' % (hd, where, e))
                 continue
@@ -873,7 +883,7 @@ def _shoulder_hits(cuts, t, milled, top, other):
     # those near it: a setup has tens of thousands of moves
     cell = 2.0
     grid = {}
-    for g, (moves, rm) in enumerate(milled):
+    for g, (moves, rm, *_) in enumerate(milled):
         for m in moves:
             for i in range(int(math.floor((min(m[1], m[4]) - rm) / cell)),
                            int(math.floor((max(m[1], m[4]) + rm) / cell)) + 1):
@@ -903,7 +913,7 @@ def _shoulder_hits(cuts, t, milled, top, other):
                     for g, ms in grid.get((ci, cj), {}).items():
                         near.setdefault(g, {}).update((id(q), q) for q in ms)
                     onear.update((id(q), q) for q in ogrid.get((ci, cj), ()))
-            subset = [(list(v.values()), milled[g][1]) for g, v in near.items()]
+            subset = [(list(v.values()),) + tuple(milled[g][1:]) for g, v in near.items()]
             cleared = _cleared_to(x, y, rad - SHOULDER_CLEAR, top, subset, list(onear.values()))
             if cleared > zb + UNCUT_TOL:
                 hits.append((x, y, zb, cleared))
@@ -1181,12 +1191,12 @@ def _check_gcode(rep, cam, s, ops, tools, sections, deadline, holes=None, swept=
             if o.strategy != 'thread':
                 _check_cones(rep, sn, o, cuts, s, points, milled, top, t['d'])
             if t['type'] in MILLING:
-                milled.append((cuts, t['d'] / 2))
+                milled.append((cuts, t['d'] / 2, t['type'] == 'ball end mill'))
         elif t['type'] in MILLING:
             if o.strategy in ('pocket2d', 'contour2d') and t['type'] != 'chamfer mill':
                 _check_plunges(rep, 'E4', 'warning', sn, o, moves, t, holes, milled, to_world, top,
                                other=other, box=box)
-            milled.append((cuts, t['d'] / 2))
+            milled.append((cuts, t['d'] / 2, t['type'] == 'ball end mill'))
         if surf is not None and t['d']:
             _add_cuts(surf, s, o, t, cuts, to_world, top, o.operationId in tab_ids)
         if t['type'] in MILLING and t['type'] != 'chamfer mill':
