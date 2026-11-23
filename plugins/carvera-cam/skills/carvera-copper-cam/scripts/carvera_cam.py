@@ -97,16 +97,15 @@ SLOPE_ROUGH = {'boundaryMode': "'selection'", 'boundaryContainment': "'outside'"
                'boundaryOffset': '0mm', 'useStockToLeave': 'true', 'simpleStockToLeave': 'true',
                'stockToLeave': '%gmm' % SLOPE_ALLOWANCE, 'optimalLoad': '0.5mm',
                'maximumStepdown': '1mm'}
-# The ball's centre may leave the slopes' silhouette only so far that the ball
-# stays inside the outline cut's slot, one 3.175 mm end mill wide, where a slope
-# runs out to the outline (_slope_ops sets boundaryOffset). Containment
-# 'outside', which lets it go out by its radius, took the 6 mm ball past the
-# slot and 2.95 mm into a tab on the portaPLUTO midplate (TB1), and 'center'
-# with no offset made no passes at all there ("No passes to link").
-SLOPE_FINISH = {'boundaryMode': "'selection'", 'boundaryContainment': "'center'"}
-# how far Fusion's parallel passes still run past their boundary (mm): 0.81 mm
-# on the midplate, at boundary offsets of -1, -0.5 and 0 mm
-SLOPE_OVERRUN = 1.0
+# The ball's passes are bounded by where it touches the slopes, not by its
+# centre (Fusion's "Contact Point Boundary", boundaryConfineTool), so it cuts
+# the slopes right out to their edges and never runs past them into a tab or
+# the copper beyond. A centre boundary pulled in by the passes' overrun left a
+# strip of copper up to 0.4 mm thick along the edges of the portaPLUTO
+# midplate's slope, and containment 'outside' took the 6 mm ball 2.95 mm into a
+# tab (TB1).
+SLOPE_FINISH = {'boundaryMode': "'selection'", 'boundaryContainment': "'center'",
+                'boundaryConfineTool': 'true', 'boundaryOffset': '0mm'}
 # Tapped holes: the lab's pre-drilling and thread-milling recipe, per thread
 # size, lives in references/threads.toml, which is read on every run.
 THREADS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -4089,6 +4088,14 @@ FX_JAW_TOP = 29.53
 FX_PLATE_CORNER = (0.0, 0.0, -17.78)
 FX_MAX_OPENING = 210.0  # how far the lab's vise opens; build warns past it
 GRIP = 4.3
+# How close a tool may come to the vise (mm), radially and axially. On the
+# portaPLUTO midplate, Fusion's default of 5 mm left copper by the bottom vise's
+# insert bars, which grip the part's X faces. The tools stayed 5 mm below the
+# bars, 1 mm short of a pocket floor that runs out to the part's side (16.9 mm3
+# of copper), and the ball end mill kept off the slope by a bar's end (a patch
+# up to 0.4 mm thick). At 1 mm both were cut, and the simulation found no
+# collision with the vise.
+FIXTURE_CLEARANCE = 1.0
 
 
 def _step_bodies(path):
@@ -4462,6 +4469,9 @@ def _setup(cam, name, body, machine, stock, top, x_axis, vise=None, warnings=Non
         si.fixtureEnabled = True
         si.fixtures = [vise[0]]
     setup = cam.setups.add(si)
+    if vise is not None:
+        for n in ('radialFixtureClearanceSetup', 'axialFixtureClearanceSetup'):
+            _try_set(setup.parameters, n, '%gmm' % FIXTURE_CLEARANCE)
     try:  # the machine stays in the simulation, out of the way elsewhere
         setup.visibilityManager.machineVisible = False
         setup.visibilityManager.machineBaseVisible = False
@@ -6978,11 +6988,8 @@ class _Side:
         stepover = self.plan.get('ball_stepover') or stepover
         ops['main'].append(b.op(setup, 'adaptive', (ENDMILL, 'rough'), 'Slopes (rough)',
                                 dict(SLOPE_ROUGH), _sel_boundary(faces)))
-        ball_r = float(self.plan['ball']) / 2
         ops['main'].append(b.op(setup, 'parallel', desc, 'Slopes', dict(
-            SLOPE_FINISH, stepover='%gmm' % stepover,
-            boundaryOffset='%gmm' % round(ENDMILL_D - ball_r - SLOPE_OVERRUN, 4)),
-            _sel_boundary(faces)))
+            SLOPE_FINISH, stepover='%gmm' % stepover), _sel_boundary(faces)))
 
     def _chamfer_ops(self):
         """The modelled chamfers and the deburrs."""
@@ -8891,10 +8898,20 @@ def build(args):
     wanted = list(dict.fromkeys(n for ns in per_side for n in ns))
     tools.numbers = _shared_slots(wanted, per_side, tools.first_free)
     if tools.numbers:
-        log.append('the setups need more 1/8" shank tools than the tool changer holds, so a '
-                   "tool only the bottom setup uses takes the slot of one only the top uses, "
-                   'swapped at the flip: ' + ', '.join(
-                       'T%d %s' % (n, d) for (d, _), n in sorted(tools.numbers.items(), key=lambda x: x[1])))
+        # a slot that holds one tool in the top setup and another in the bottom
+        # one: the operator must swap them at the flip, so it is a warning
+        by_slot = {}
+        for (d, k), n in tools.numbers.items():
+            for side, needs in zip(('top', 'bottom'), per_side):
+                if (d, k) in needs:
+                    by_slot.setdefault(n, {})[side] = d
+        swaps = [(n, v) for n, v in sorted(by_slot.items())
+                 if 'top' in v and 'bottom' in v and v['top'] != v['bottom']]
+        if swaps:
+            warnings.append('tool numbers differ between the setups, so swap these tools at the '
+                            'flip: ' + '; '.join('T%d is the %s in the top setup and the %s in the '
+                                                 'bottom setup' % (n, v['top'], v['bottom'])
+                                                 for n, v in swaps))
     for desc, key in _slot_order(wanted):
         tools.get(desc, key)
     b = Builder(cam, tools, log, outline=_outline_polygon(

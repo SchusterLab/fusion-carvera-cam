@@ -68,6 +68,7 @@ With `rough: 6`, the 6 mm end mill roughs ahead of T2 (see "Roughing with the 6 
 When the 1/8″-shank tools of both setups need more than the tool changer's six slots, the setups share slots (`_shared_slots`).
 A tool both setups use keeps one slot for both.
 The tools only the top setup uses take the slots after those, and the tools only the bottom setup uses take the same slots again, so the operator swaps them at the flip.
+`build` lists each such slot under its warnings, with the tool it holds in each setup.
 
 With the lab's operation order (see below), that usually puts the small end mills first, then the drills, the thread mills and the chamfering bit. A drill that pre-drills a hole a small end mill bores (step 3), or drills a hole that opens in a pocket floor (step 5), runs earlier and so takes its slot ahead of the small end mills.
 
@@ -180,6 +181,9 @@ The lab's pattern is `2026-01-20_sample-puck-6port7x7` (project `2026-01-06_smpm
 - The jaws grip the stock's Y edges, 4.3 mm deep; the fixed jaw is on the back edge, the one the part is 10 mm from, and the adjustable jaw opens to the stock's Y size.
 - The bottom setup has its own copy of the fixture, turned 180° about X with the part, gripping the stock left after the top program.
 - Both setups list their copy as the setup's fixture and put it on the machine (Part Position): the fixture's point `Point1`, 2 mm inside the plate's corner and 1.27 mm above its bottom, goes on the machine's `Point1` (the Table Attach Point), so the machine's own geometry is checked too.
+- A tool may come within 1 mm of the fixture, radially and axially (`FIXTURE_CLEARANCE`).
+  Fusion's default of 5 mm left copper beside the bottom vise's insert bars on the portaPLUTO midplate: 1 mm on a pocket floor that runs out to the part's side, and up to 0.4 mm on a slope by a bar's end.
+  At 1 mm the simulation found no collision with the vise.
 
 The lab built this with a Manufacturing Model holding the stock, the part and two embedded copies of the fixture.
 The generator works in the part's design instead, and adds the fixture's bodies to it as fixed geometry: an inserted copy of the fixture assembly comes in through the API with its jointed parts unsolved and scattered.
@@ -283,7 +287,9 @@ Across the jaws the stock lies against the fixed jaw, and its front side, wherev
 A face neither level nor upright that the chamfering bit does not cut (a chamfer at another angle than 45°, or wider than 1.4375 mm) is cut in two operations, after the finishing passes and before the deburrs:
 
 - "Slopes (rough)": a 3D adaptive clearing with T2, the 3.175 mm end mill (with `rough: 6`, the 6 mm end mill at its own settings), bounded by the slopes' outer loops, the tool's edge allowed out to the loop and its centre past it, leaving 0.2 mm, with a 0.5 mm optimal load and a 1 mm maximum stepdown.
-- "Slopes": parallel passes of the ball end mill (`ball`: Makera Metal - 3.175*10mm, 0.2 mm apart, by default; Makera Ball Endmill Metal - 6*18mm, 0.35 mm apart, with `ball: 6`), leaving scallops about 3 and 5 µm high. The ball's centre stays within the slopes' outer loops, offset by the outline cut's width less the ball's radius and less 1 mm, since Fusion's passes run up to 0.81 mm past their boundary: so where a slope runs out to the outline, the ball stays inside the outline cut's slot, and does not cut the tabs or the stock beyond it.
+- "Slopes": parallel passes of the ball end mill (`ball`: Makera Metal - 3.175*10mm, 0.2 mm apart, by default; Makera Ball Endmill Metal - 6*18mm, 0.35 mm apart, with `ball: 6`), leaving scallops about 3 and 5 µm high.
+  The passes are bounded by where the ball touches the slopes, not by its centre (Fusion's "Contact Point Boundary"), with no offset.
+  The ball then cuts each slope right out to its edges and never runs past them, so where a slope runs out to the outline it does not cut the tabs or the stock beyond.
 
 `ball_stepover` sets the passes' spacing, up to half the ball's width: wider passes take less time and leave higher scallops, and `build` warns with their height.
 On the portaPLUTO midplate's 885 mm² slope, the 6 mm ball at 0.85 mm leaves scallops about 30 µm high.

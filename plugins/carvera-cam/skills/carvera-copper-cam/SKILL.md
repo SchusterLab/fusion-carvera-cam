@@ -201,6 +201,7 @@ This step needs Windows, where `sim_ui.ps1` runs; elsewhere, ask the user to run
 Report to the user, plainly:
 
 - the tool list by slot (T1, T2, …), which slots need a manual tool change, and where in each program the collet changes between 6 mm and 3.175 mm;
+- every slot that holds one tool in the top setup and another in the bottom setup, which `build` lists under its warnings: the operator must swap those tools at the flip, so say so plainly;
 - the `.cnc` files `generate` last posted, with their paths, and the NC programs' order on the machine: run `_top`; with two setups, flip the part and run `_bottom`; in window machining, hot-glue the part to the stock round it, then run `_tabs` last, which cuts the tabs and frees the part; with snip-off tabs, snip the tabs after `_top`, and clamp the part alone by its X faces for `_bottom`, with the origin on its corner (in Fusion they are named `<user>_<part>_top (carvera-cam)` and so on; the files they write are `<user>_<part>_top.cnc` and so on);
 - the total machining time, and that aluminum runs the same programs at 200% feed and spindle override;
 - every warning from `build`, `generate` and the check, and every feature the generator did not machine;
