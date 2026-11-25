@@ -282,10 +282,16 @@ def _thread_faces(design):
                 if hf.holeTapType != adsk.fusion.HoleTapTypes.TappedHoleTapType:
                     continue
                 name = hf.tappedHoleInfo.threadDesignation.split('x')[0]
+                # the modelled (minor) diameter, which the copies match even
+                # when the hole's own faces are gone, as when a mirror of the
+                # body into a new one is followed by removing the original:
+                # its sideFaces then fail with "InternalValidationError : xlBody"
+                radii.append((hf.holeDiameter.value / 2, name))
+            except Exception:
+                continue
+            try:
                 for f in hf.sideFaces:
                     out[f.tempId] = name
-                    if f.geometry.surfaceType == adsk.core.SurfaceTypes.CylinderSurfaceType:
-                        radii.append((f.geometry.radius, name))
             except Exception:
                 pass
         if radii:
@@ -1123,14 +1129,16 @@ def _turned_axes(top):
             '+Y': 'xzy', '-Y': 'xzy'}[top]
 
 
-def _quarter_matrix(body):
+def _quarter_matrix(body, sign=1):
     """A quarter turn about the Z axis through the body's centre: the part's X
-    and Y swap, so that the side to grip lies across the vise's jaws."""
+    and Y swap, so that the side to grip lies across the vise's jaws. sign 1
+    turns it anticlockwise seen from above, -1 clockwise, which puts the part's
+    ends the other way round along the stock (build "quarter_turn")."""
     bb = body.boundingBox
     c = adsk.core.Point3D.create(*[(p + q) / 2 for p, q in
                                    zip(bb.minPoint.asArray(), bb.maxPoint.asArray())])
     m = adsk.core.Matrix3D.create()
-    m.setToRotation(math.pi / 2, adsk.core.Vector3D.create(0, 0, 1), c)
+    m.setToRotation(sign * math.pi / 2, adsk.core.Vector3D.create(0, 0, 1), c)
     return m
 
 
@@ -1190,7 +1198,8 @@ def _machined_body(args, design, make, quarter=False):
     args['top'] names that face. Without it, the face with more features is
     machined first: when the design's bottom face has more (see _feature_counts),
     the part is turned over. With quarter, it is also
-    given a quarter turn about Z (see _quarter_matrix). With make, a body in the
+    given a quarter turn about Z, quarter (1 or -1) giving its
+    direction (see _quarter_matrix). With make, a body in the
     root component of a parametric design is turned in place by a Move feature
     named TURN_FEATURE, which the next build deletes (_delete_previous), turning
     it back. Fusion's 2D chamfer fails with "an unexpected error" on every face
@@ -1229,7 +1238,7 @@ def _machined_body(args, design, make, quarter=False):
         return body, a, top, n
     m = _top_matrix(body, top)
     if quarter:
-        m.transformBy(_quarter_matrix(body))
+        m.transformBy(_quarter_matrix(body, quarter))
     tb = adsk.fusion.TemporaryBRepManager.get()
     temp = tb.copy(body)
     tb.transform(temp, m)
@@ -4256,19 +4265,23 @@ def _vise_matrices_x(box, held_bottom, held_top):
     return m, adj
 
 
-def _vise_matrices(box, held_bottom, held_top, flipped):
+def _vise_matrices(box, held_bottom, held_top, flipped, jaw_x):
     """Placements (fixed side, adjustable side) of the fixture for one setup.
 
     held_bottom..held_top is the stock's Z extent in the setup's own upright
     frame. For the bottom setup that frame is the model turned 180 degrees about
     Y through the stock's centre, as the setup's WCS turns it: the stock turns
-    about the jaws' axis, so its back edge stays on the fixed jaw.
+    about the jaws' axis, so its back edge stays on the fixed jaw. jaw_x is the
+    jaws' centre along the stock in the top setup's frame, in cm (plan
+    "stock_cx").
     """
     (x0, y0, _), (x1, y1, _) = box
     cx = (x0 + x1) / 2
+    if flipped:  # the flip below mirrors X about the stock's centre, so the jaws
+        jaw_x = 2 * cx - jaw_x  # grip the same stretch of the part in both setups
     grip = min(GRIP, (held_top - held_bottom) * 10 - 1.0) / 10
     # fixture X (towards the fixed jaw) -> +Y, fixture Y -> -X, Z -> Z
-    origin = adsk.core.Point3D.create((x0 + x1) / 2 + FX_JAW_CENTRE / 10,
+    origin = adsk.core.Point3D.create(jaw_x + FX_JAW_CENTRE / 10,
                                       y1 - FX_FIXED_FACE / 10,
                                       held_bottom - (FX_JAW_TOP / 10 - grip))
     m = adsk.core.Matrix3D.create()
@@ -8660,22 +8673,52 @@ def _stock_end(body, stock, top, quarter, a):
     the stock's length falls at its other end, and the end cut side-mills that
     end when it is narrower than the end mill (see _end_chains)."""
     (k, v), = stock['end'].items()
-    if k not in TOPS or k[1] == 'Z':
-        raise RuntimeError('stock["end"] must name one end, "+X", "-X", "+Y" or "-Y", in the '
-                           "design's axes")
-    vec = adsk.core.Vector3D.create(*[(1 if k[0] == '+' else -1) * (k[1] == c) for c in 'XYZ'])
-    m = _top_matrix(body, top)
-    if quarter:
-        m.transformBy(_quarter_matrix(body))
-    vec.transformBy(m)
-    if abs(vec.x) < 0.99:
-        raise RuntimeError("stock[\"end\"] must name one of the part's ends, which the end cut "
-                           'frees, not a side the vise grips')
+    x_end = _turned_end(body, 'end', k, top, quarter)
     spare = stock['x'] - a['size'][0]
     if not -1e-6 <= v <= spare + 1e-6:
         raise RuntimeError('stock["end"] must be between 0 and %g mm, the stock longer than the '
                            'part' % round(spare, 3))
-    return {'x_end': 1 if vec.x > 0 else -1, 'x_offset': v}
+    return {'x_end': x_end, 'x_offset': v}
+
+
+def _turned_end(body, key, k, top, quarter):
+    """The turned part's X end (+1 or -1) that stock[key]'s end k ("-Y" and so
+    on, in the design's axes) names, for stock held by its sides."""
+    if k not in TOPS or k[1] == 'Z':
+        raise RuntimeError('stock["%s"] must name one end, "+X", "-X", "+Y" or "-Y", in the '
+                           "design's axes" % key)
+    vec = adsk.core.Vector3D.create(*[(1 if k[0] == '+' else -1) * (k[1] == c) for c in 'XYZ'])
+    m = _top_matrix(body, top)
+    if quarter:
+        m.transformBy(_quarter_matrix(body, quarter))
+    vec.transformBy(m)
+    if abs(vec.x) < 0.99:
+        raise RuntimeError("stock[\"%s\"] must name one of the part's ends, which the end cut "
+                           'frees, not a side the vise grips' % key)
+    return 1 if vec.x > 0 else -1
+
+
+def _stock_jaws(body, stock, top, quarter):
+    """stock["jaws"], {"-Y": mm} in the design's axes, for stock held by its
+    sides: the jaws' centre lies `mm` from the stock's middle towards that end
+    of the stock, instead of on its middle, so that they grip a part whose
+    sides are straight only off its middle. Returns the shift in mm along the
+    turned part's X. The jaws must stay on the stock."""
+    (k, v), = stock['jaws'].items()
+    spare = (stock['x'] - FX_JAW_WIDTH) / 2
+    if not -1e-6 <= v <= spare + 1e-6:
+        raise RuntimeError('stock["jaws"] must be between 0 and %g mm, so that the %.1f mm jaws '
+                           'stay on the stock' % (round(spare, 3), FX_JAW_WIDTH))
+    return _turned_end(body, 'jaws', k, top, quarter) * v
+
+
+def _quarter_sign(args):
+    """The quarter turn's direction, 1 or -1, from build's "quarter_turn"
+    (90, the default, or -90 degrees about Z, seen from above)."""
+    t = args.get('quarter_turn', 90)
+    if t not in (90, -90):
+        raise RuntimeError('quarter_turn must be 90 or -90 (degrees about Z)')
+    return 1 if t == 90 else -1
 
 
 def _quarter_turn(body, stock, top='+Z'):
@@ -8716,8 +8759,16 @@ def build(args):
                   For stock held by its sides, "end": {"-Y": mm} (the end in
                   the design's axes) puts the stock's end that far past the
                   part's end, instead of centring the part along the stock
-                  (see _stock_end)
-      sides:     1 or 2 setups (default: 2 when the bottom has features to cut or
+                  (see _stock_end), and "jaws": {"-Y": mm} moves the
+                  jaws' centre that far from the stock's middle towards that
+                  end, for a part whose sides are straight only off its middle
+                  (see _stock_jaws)
+      quarter_turn: when build turns the part a quarter about Z (see
+                _quarter_turn), the way it turns, 90 (default) or -90 degrees
+                seen from above: -90 puts the part's ends the other way round
+                along the stock, as to have its long overhang at the machine's
+                front
+      sides:    1 or 2 setups (default: 2 when the bottom has features to cut or
                  stock to face, else 1)
       taps:      {"1.6": "M2", ...} hole diameter (as analyze prints it) -> thread
       name:      program name prefix (default: document name)
@@ -8779,7 +8830,7 @@ def build(args):
     if not _cam(create=False):
         body0 = _find_body(args)
         stock0 = args['stock']
-        q0 = _quarter_turn(body0, stock0, top_face or '+Z')
+        q0 = _quarter_turn(body0, stock0, top_face or '+Z') and _quarter_sign(args)
         if q0:
             stock0 = dict(stock0, x=stock0['y'], y=stock0['x'])
         a0, top0 = _machined_body(args, design, False, q0)[1:3]
@@ -8810,7 +8861,7 @@ def build(args):
     except AttributeError:  # Fusion before design intents
         pass
     if _quarter_turn(_find_body(args), args['stock'], top_face or '+Z'):
-        quarter = True
+        quarter = _quarter_sign(args)
         args = dict(args, stock=dict(args['stock'], x=args['stock']['y'], y=args['stock']['x']))
     else:
         quarter = False
@@ -8834,6 +8885,11 @@ def build(args):
             raise RuntimeError('stock["end"] places stock held by its sides along its length, '
                                'and this stock is not held by its sides')
         stock = dict(stock, **_stock_end(body0, stock, top_face, quarter, a))
+    if stock.get('jaws'):
+        if not ends:
+            raise RuntimeError('stock["jaws"] moves the jaws along stock held by its sides, '
+                               'and this stock is not held by its sides')
+        stock = dict(stock, jaw_shift=_stock_jaws(body0, stock, top_face, quarter))
     # stock left below the part; centred by default. Moving the part up or down
     # shifts machining time between the top and bottom setups, and so when the
     # operator has to come back to flip the stock. One side: on the stock's bottom.
@@ -8977,7 +9033,8 @@ def build(args):
                     if stock['x_offset'] + stock.get('tol', 0.0) < _end_tool(
                         {'end_tool': strategy['end_tool']})[1] - 1e-6 else None)
         if stock.get('x_end') else None,
-        'stock_cx': sum(p[0] for p in _stock_box(body, stock)) / 2,  # cm: the jaws' centre
+        # cm: the jaws' centre, the stock's middle unless stock "jaws" moves it
+        'stock_cx': sum(p[0] for p in _stock_box(body, stock)) / 2 + stock.get('jaw_shift', 0) / 10,
         'tab': {'band': band, 'overlap': overlap, 'width': tab_width, 'z': tab_z,
                 'count': n_tabs},
         # Fusion's tabs in the snip-off tabs' outline cut (outline_through)
@@ -9042,7 +9099,7 @@ def build(args):
         fixture = _fixture_bodies()
         z0, ztop = box[0][2], a['ztop'] / 10
         vises = [_add_vise(design, VISE_PREFIX + 'top', fixture,
-                           *_vise_matrices(box, z0, box[1][2], False))]
+                           *_vise_matrices(box, z0, box[1][2], False, plan['stock_cx']))]
         if sides == 2 and plan.get('snip'):
             bb = body.boundingBox
             part_box = ((bb.minPoint.x, bb.minPoint.y, bb.minPoint.z - plan['margin_bottom'] / 10),
@@ -9051,7 +9108,7 @@ def build(args):
                                    *_vise_matrices_x(part_box, -ztop, -part_box[0][2])))
         elif sides == 2:
             vises.append(_add_vise(design, VISE_PREFIX + 'bottom', fixture,
-                                   *_vise_matrices(box, -ztop, -z0, True)))
+                                   *_vise_matrices(box, -ztop, -z0, True, plan['stock_cx'])))
         for occ, _ in vises:  # out of the way; the setups still carry them as fixtures
             occ.isLightBulbOn = False
         vises += [None]
@@ -9138,7 +9195,7 @@ def build(args):
     print(json.dumps({
         'top': top_face,
         'turned_over': flipped,
-        'quarter_turned': quarter,
+        'quarter_turned': bool(quarter),
         'strategy': strategy,
         'tools': [{'T': n, 'tool': d, 'preset': p} for n, d, p in tools.order],
         'operations': log,
@@ -9420,12 +9477,20 @@ def generate(args=None):
             report.append(entry)
     total = sum(e.get('machining_time_s', 0) for e in report)
     invalid = [e['op'] for e in report if not e['toolpath']]
-    posted = _post_programs(cam, args.get('folder')) if not pending and not invalid else []
+    # a setup can lose its model and fixture selections after build made it
+    # (seen once, cause not found): its stock then sits off the machine's table,
+    # and the simulation reports the stock and the tool in the frame throughout
+    lost = [s.name for s in cam.setups if s.name.endswith(SETUP_TAG)
+            and (s.models.count == 0 or (s.fixtureEnabled and s.fixtures.count == 0))]
+    why = '; '.join(w for w in (
+        'operations without a valid toolpath: ' + ', '.join(invalid) if invalid else '',
+        'setups whose model or fixture selection is empty (build again): ' + ', '.join(lost)
+        if lost else '') if w)
+    posted = _post_programs(cam, args.get('folder')) if not pending and not why else []
     print(json.dumps({'status': 'done' if not pending else 'partial', 'adjusted': adjusted,
                       'machining_time_min': round(total / 60, 1), 'pending': pending,
                       'posted': posted,
-                      'not_posted': ('operations without a valid toolpath: ' + ', '.join(invalid))
-                      if invalid else None,
+                      'not_posted': why or None,
                       'operations': report}, indent=1))
 
 
@@ -9592,6 +9657,9 @@ def _fit_deburrs(cam, adjusted, rounds=3):
                     by_op[i - 1] += moves
             to_wcs, tw = ck['_world_to_wcs'](s), ck['_wcs_to_world'](s)
             top = ck['_mm'](ck['_v'](s.parameters, 'stockZHigh', 0))
+            box = [ck['_mm'](ck['_v'](s.parameters, n))
+                   for n in ('stockXLow', 'stockXHigh', 'stockYLow', 'stockYHigh')]
+            box = None if None in box else box
             other = []
             for ax, ay, az, bx, by, bz, cz, rm in swept:
                 a, b, c = to_wcs(ax, ay, az), to_wcs(bx, by, bz), to_wcs(ax, ay, cz)
@@ -9603,7 +9671,7 @@ def _fit_deburrs(cam, adjusted, rounds=3):
                 t = ck['_tool'](o)
                 if t['type'] == 'chamfer mill' and o.name.startswith('Deburr') and cuts:
                     hits = ck['_shoulder_hits'](cuts, dict(t, params=o.parameters), milled,
-                                                top, other)
+                                                top, other, box)
                     n = _drop_deburr_edges(o, [tw(x, y, zb) for x, y, zb, _ in hits])
                     if n:
                         redo.append(o)

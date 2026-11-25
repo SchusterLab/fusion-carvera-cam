@@ -533,7 +533,7 @@ def _drilled(moves, t, to_world, top, sn):
             for (x, y), z in deepest.items() if z < top]
 
 
-def _cleared_to(x, y, r, top, milled, other=()):
+def _cleared_to(x, y, r, top, milled, other=(), box=None):
     """How deep earlier milling passes cleared the whole footprint of a tool of
     radius r at (x, y): the WCS z, or `top` where they left some of it uncut.
     The footprint is sampled at its centre and at eight points 0.05 mm inside
@@ -542,7 +542,9 @@ def _cleared_to(x, y, r, top, milled, other=()):
     tool radius) per operation. `other` holds the cuts of earlier setups, each
     as (ax, ay, bx, by, lo, hi, tool radius) in this setup's WCS: the tool swept
     the column from lo to hi along the line from (ax, ay) to (bx, by). A point
-    is also cleared as deep as those columns join the stock this setup cleared."""
+    is also cleared as deep as those columns join the stock this setup cleared.
+    With the stock box (x0, x1, y0, y1), points outside it hold no copper and
+    are left out."""
     rs = max(r - 0.05, 0.0)
     pts = [(x, y)] + [(x + rs * math.cos(a * math.pi / 4), y + rs * math.sin(a * math.pi / 4))
                       for a in range(8)]
@@ -588,6 +590,11 @@ def _cleared_to(x, y, r, top, milled, other=()):
                 if hi >= depth[i] - 0.01 and lo < depth[i]:
                     depth[i] = lo
                     moved = True
+    if box:
+        depth = [d for d, (qx, qy) in zip(depth, pts)
+                 if box[0] - 0.01 < qx < box[1] + 0.01 and box[2] - 0.01 < qy < box[3] + 0.01]
+        if not depth:
+            return -math.inf
     return max(depth)
 
 
@@ -871,12 +878,14 @@ def _chamfer_cone(t):
     return tip_d / 2, math.tan(taper), t['d'] / 2
 
 
-def _shoulder_hits(cuts, t, milled, top, other):
+def _shoulder_hits(cuts, t, milled, top, other, box=None):
     """Where a chamfering bit's body above its cone, 3.175 mm across, runs into
     stock the earlier operations of the setup have left: [(x, y, body's bottom
     z, z the stock is cut down to)] in the setup's WCS, mm, along the cuts every
     0.5 mm. The body's footprint, a little inside its edge, is to be cleared
-    below the body's bottom (_cleared_to)."""
+    below the body's bottom (_cleared_to). Where the footprint reaches past the
+    stock box (x0, x1, y0, y1), as beside a side the part shares with the stock,
+    that part of it meets no copper."""
     tip_r, k_, rad = _chamfer_cone(t)
     lift = (rad - tip_r) / k_  # from the tip up to where the cone meets the body
     # the earlier cuts by cells of `cell` mm, so that each point looks only at
@@ -906,6 +915,10 @@ def _shoulder_hits(cuts, t, milled, top, other):
             x, y, z = (m[1] + u * (m[4] - m[1]), m[2] + u * (m[5] - m[2]),
                        m[3] + u * (m[6] - m[3]))
             zb = z + lift
+            r = rad - SHOULDER_CLEAR
+            if box and (x + r <= box[0] + 0.01 or x - r >= box[1] - 0.01 or
+                        y + r <= box[2] + 0.01 or y - r >= box[3] - 0.01):
+                continue
             near, onear = {}, {}
             for ci in range(int(math.floor((x - rad) / cell)), int(math.floor((x + rad) / cell)) + 1):
                 for cj in range(int(math.floor((y - rad) / cell)),
@@ -914,18 +927,19 @@ def _shoulder_hits(cuts, t, milled, top, other):
                         near.setdefault(g, {}).update((id(q), q) for q in ms)
                     onear.update((id(q), q) for q in ogrid.get((ci, cj), ()))
             subset = [(list(v.values()),) + tuple(milled[g][1:]) for g, v in near.items()]
-            cleared = _cleared_to(x, y, rad - SHOULDER_CLEAR, top, subset, list(onear.values()))
+            cleared = _cleared_to(x, y, rad - SHOULDER_CLEAR, top, subset, list(onear.values()),
+                                  box)
             if cleared > zb + UNCUT_TOL:
                 hits.append((x, y, zb, cleared))
     return hits
 
 
-def _check_shoulder(rep, sn, o, cuts, t, milled, top, other, to_world):
+def _check_shoulder(rep, sn, o, cuts, t, milled, top, other, to_world, box=None):
     """DB4: a chamfering bit's body must not run into stock the earlier
     operations of the setup have left, such as copper in a gap no end mill
     reaches, which the part's model does not show (DB3 tests the body against
     the part). Fusion's simulation flags it as Stock+Shoulder."""
-    hits = _shoulder_hits(cuts, t, milled, top, other)
+    hits = _shoulder_hits(cuts, t, milled, top, other, box)
     if hits:
         x, y, zb, cleared = hits[0]
         w = [round(v * 10, 3) for v in to_world.coords(x, y, zb)]
@@ -1181,7 +1195,7 @@ def _check_gcode(rep, cam, s, ops, tools, sections, deadline, holes=None, swept=
         if t['type'] == 'chamfer mill':
             chamfers.append((o, dict(t, params=o.parameters), cuts))
             _check_shoulder(rep, sn, o, cuts, dict(t, params=o.parameters), milled_before, top,
-                            other, to_world)
+                            other, to_world, box)
         if t['type'] == 'drill':
             holes += _drilled(moves, t, to_world, top, sn)
             points += _drill_points(moves, t)
