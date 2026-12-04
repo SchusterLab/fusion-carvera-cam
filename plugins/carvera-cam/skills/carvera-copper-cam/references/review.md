@@ -15,12 +15,12 @@ The simulation ([simulation.md](simulation.md)) comes after both.
 
 1. **Is each finding real?**
    For every finding the checker reports, look at the geometry or the G-code it names and decide whether the part would come out wrong.
-   A rule can misfire on a shape its author did not test: on parts turned over for machining, DB1 once flagged 145 inside corners as edges with no deburr, because it took the floor's side of an edge from the order of the face's edges.
+   A rule can misfire on a shape its author did not test, such as a part turned over for machining.
    A finding that is wrong is a bug in the rule: fix it in `check_cam.py`.
 2. **The order makes sense.**
    `build` orders each setup's operations for the fewest tool changes, keeping each one after the operations it depends on (conventions.md, "Run order"), and no rule checks the order as a whole.
    Drills come before the cuts that enter their holes, the outline cut before anything that enters from its groove, every roughing pass before its finishing pass, the drills in a pocket floor and the slots before the finishing pockets, the deburr last but for the tab cut, and the tab cut last of all, in its own program.
-   With `rough: 6`, each setup runs the 6 mm end mill's block early and in one piece, and the drills of holes that open on a step come right after it; with snip-off tabs, the top setup's through cut comes last instead of a tab program.
+   Where the 6 mm end mill roughs, each setup runs its block early and in one piece, and the drills of holes that open on a step come right after it; with snip-off tabs, the top setup's through cut comes last instead of a tab program.
 3. **The times are plausible.**
    Facing usually takes the longest.
    An operation that takes many times longer than a similar one, or whose cut length is far longer than its feature needs, often means a toolpath that wanders, such as one that feeds in from the stock's edge.

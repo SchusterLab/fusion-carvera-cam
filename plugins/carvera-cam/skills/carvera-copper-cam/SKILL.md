@@ -21,7 +21,7 @@ The stock decides how the part is machined, and `build` works it out from the st
 
 | Stock | How the part is held | Programs, two setups | Programs, one setup |
 |---|---|---|---|
-| larger than the part in both X and Y, by 6.175 mm or more on every side | by tabs to the stock round it | `_top`, `_bottom`, `_tabs` (no `_tabs` with `rough: 6`) | `_top`, `_tabs` |
+| larger than the part in both X and Y, by 6.175 mm or more on every side (9 mm where the 6 mm end mill roughs) | by tabs to the stock round it | `_top`, `_bottom`, `_tabs` (no `_tabs` where the 6 mm end mill roughs) | `_top`, `_tabs` |
 | the part's own size along one side, longer along the other, and the part longer than the jaws are wide (95.5 mm) | by its own sides, in the jaws | `_top`, `_bottom` | `_top` |
 | the part's own X and Y size | by its own sides, in the jaws | `_top`, `_bottom` | `_top` |
 
@@ -29,7 +29,10 @@ The stock decides how the part is machined, and `build` works it out from the st
 
 **Window machining** cuts the part out of larger stock: an outline cut round the part leaves four tabs holding it to the stock, and the last program, `_tabs`, cuts them. Before `_tabs` runs, the operator hot-glues the part to the stock round it, so that the freed part stays put. With two setups the tabs sit at mid-thickness, and with one on the part's bottom face.
 
-**Snip-off tabs** replace the tab program when the 6 mm end mill roughs (`rough: 6`) a part with two setups and at least 0.3 mm of stock below it. The top program ends by cutting the outline through the stock, leaving tabs only in the stock below the part. The operator snips them, and the bottom program holds the part alone, by its X faces, and faces the tabs' stubs off. The programs are `_top` and `_bottom`; [references/conventions.md](references/conventions.md), "Snip-off tabs", has the details.
+**Snip-off tabs** replace the tab program when the 6 mm end mill roughs (see `rough`) a part with two setups and at least 0.3 mm of stock below it.
+The top program ends by cutting the outline through the stock, leaving tabs only in the stock below the part.
+The operator snips them, and the bottom program holds the part alone, by its X faces, and faces the tabs' stubs off.
+The programs are `_top` and `_bottom`; [references/conventions.md](references/conventions.md), "Snip-off tabs", has the details.
 
 **Stock that fits the part along one side** holds the part by those sides in the jaws; cuts through the whole stock free its ends first, and there are no tabs.
 
@@ -94,7 +97,7 @@ The JSON lists, among other things:
 - `holes`: groups of holes by diameter, side (`top`, `bottom`, or `none` when closed at both ends), through or blind, and `thread`, the thread read from a tapped Hole feature;
 - `tap_candidate`: the hole's thread: the one its tapped Hole feature names, or, for a plain hole, a thread whose minor diameter matches it;
 - `floors`: pocket floors and the faces level with the part's top or bottom (the two outer faces, and any other face at that height, such as a boss's top), each with its smallest inside-corner radius (0 for a sharp corner, null when the walls have no inside corners), `side_open` for a pocket open to the side of the part, and `shelf` for a floor that steps down into a deeper pocket;
-- `windows`: through openings that are not round holes;
+- `windows`: the openings through the part that are not round holes or pieces of them, however their walls are built, each with its smallest inside corner and, under `under`, how deep below each face it starts, at the floor of the pocket it opens in;
 - `side_holes`: holes whose axis does not run along Z, which nothing cuts, each with its diameter, the middle of its axis and the axis's direction;
 - `chamfers`: the 45° chamfers and countersinks the design models, flat or cones about Z, each with a level face along its edge on the side it faces and walls along its other edge, and at most 1.4375 mm wide, with its side (`top` or `bottom`), width and heights; `build` cuts them with the chamfering bit (see Limits);
 - `sloped_faces`: the other faces neither level nor upright, such as chamfers at another angle or wider, each with a point on it, its area, its slope from level, its width and its side; `build` roughs them with a 3D adaptive clearing and finishes them with a ball end mill (see references/conventions.md, "Sloped faces");
@@ -132,7 +135,7 @@ def run(_context: str):
     })
 ```
 
-Other arguments: `body`, `sides` (1 or 2 setups; by default 2 when the bottom has features to cut, such as pocket floors, holes or the design's chamfers, or stock to face, else 1), `face` (face off the stock above and below the part, default true), `chamfer` (deburr the machined edges: the outer faces', the pocket floors' where walls fall away from them, and those of holes under counterbores; default true; the design's own chamfers are cut either way), `fixture` (model the vise, default true), `tab_width` (default 5 mm, or 3 mm for snip-off tabs), `top` (the design's face to machine first; see "Which face is the top"), `tab_z` (the tab band's centre, in mm, along the design's axis that `top` names), `ball` (the ball end mill that finishes sloped faces, in mm: 3.175, the default, or 6, Makera's "Two Flute Ball Nose Bit for Metal - 6mm"), `finish` (default true; false leaves out the finishing passes, T3's, so that the rough passes cut the faces, floors and walls to size and the next tool takes slot T3), `ball_stepover` (the ball end mill's pass spacing on sloped faces, in mm: wider is faster and leaves higher scallops; default 0.2 mm for the 3.175 mm ball, 0.35 mm for the 6 mm one), `rough` (3.175, the default, or 6: the 6 mm end mill roughs the outline, face, pockets, windows and slopes first, to save time; see references/conventions.md, "Roughing with the 6 mm end mill"), `snip_tabs` (default true: snip-off tabs where `rough: 6` allows them), `tabs` (the number of holding tabs; default 4, or 8 on a part 100 mm long or more), `tap_drills` (a thread's pre-drill for this part only, by its library description, in place of threads.toml's, such as `{"M2": "1.6*9.7mm Drill"}`), and in `stock`, `y_mode` (default `back`), `y_offset` (default 10 mm), `x_mode` (`left`, `right` or the default `center`), `x_offset` (default 10 mm), `bottom`, `origin` (the top setup's origin corner, default `top 2`), and `end` for stock held by its sides.
+Other arguments: `body`, `sides` (1 or 2 setups; by default 2 when the bottom has features to cut, such as pocket floors, holes or the design's chamfers, or stock to face, else 1), `face` (face off the stock above and below the part, default true), `chamfer` (deburr the machined edges: the outer faces', the pocket floors' where walls fall away from them, and those of holes under counterbores; default true; the design's own chamfers are cut either way), `fixture` (model the vise, default true), `tab_width` (default 5 mm, or 3 mm for snip-off tabs), `top` (the design's face to machine first; see "Which face is the top"), `tab_z` (the tab band's centre, in mm, along the design's axis that `top` names), `ball` (the ball end mill that finishes sloped faces, in mm: 3.175, the default, or 6, Makera's "Two Flute Ball Nose Bit for Metal - 6mm"), `finish` (default true; false leaves out the finishing passes, T3's, so that the rough passes cut the faces, floors and walls to size and the next tool takes slot T3), `ball_stepover` (the ball end mill's pass spacing on sloped faces, in mm: wider is faster and leaves higher scallops; default 0.2 mm for the 3.175 mm ball, 0.35 mm for the 6 mm one), `rough` (3.175 or 6; by default 6 for a part thicker than the 3.175 mm end mill's 12 mm flute, else 3.175; with 6, the 6 mm end mill roughs the outline, face, pockets, windows and slopes first, and each setup has a collet change by hand; see references/conventions.md, "Roughing with the 6 mm end mill"), `snip_tabs` (default true: snip-off tabs where the 6 mm end mill roughs and the part allows them), `tabs` (the number of holding tabs; default 4, or 8 on a part 100 mm long or more), `tap_drills` (a thread's pre-drill for this part only, by its library description, in place of threads.toml's, such as `{"M2": "1.6*9.7mm Drill"}`), and in `stock`, `y_mode` (default `back`), `y_offset` (default 10 mm), `x_mode` (`left`, `right` or the default `center`), `x_offset` (default 10 mm), `bottom`, `origin` (the top setup's origin corner, default `top 2`), and `end` for stock held by its sides.
 `end`, such as `{"-Y": 0.2}`, names one of the part's ends in the design's axes and how far past it the stock reaches, in mm; by default the part is centred along the stock (conventions.md, "Setups").
 `bottom` is the stock left below the part, in mm; the default centres the part in the stock's thickness with two setups, and is 0 with one.
 With two setups, it sets how long the top program runs before the operator flips the stock: more stock below the part moves facing time from the top program to the bottom one.
@@ -206,7 +209,8 @@ To compare a build with an earlier one, as after a change to the skill, `check_c
 
 Always do this step, without asking, unless the user asks to skip it.
 In the user's document, once its toolpaths pass both checks, follow [references/simulation.md](references/simulation.md): simulate each setup on its own with the machine and read the issues Fusion flags, then simulate all the setups together, save the stock they leave, and compare it with the part (that simulation's issues are ignored: with several setups, Fusion's collision checks are wrong).
-With snip-off tabs, simulate the top setup, give its stock to the bottom setup with `bottom_stock`, generate again, and then simulate the bottom setup, as simulation.md's "Snip-off tabs" says.
+With snip-off tabs, simulate the top setup without its tabs or deburrs, give its stock to the bottom setup with `bottom_stock`, generate again, and then simulate the bottom setup, as simulation.md's "Snip-off tabs" says.
+Compare the part with the stock saved before the deburrs, too, as simulation.md's "Before the deburrs" says: the part's model has no deburr chamfers, and in the finished stock they cut away the slivers left along the edges.
 Every issue, and every difference between the stock and the part that is not by design (that table lists those), needs attention before the program is used: compare it with the two checks' findings, and fix the toolpath or the skill.
 This step needs Windows, where `sim_ui.ps1` runs; elsewhere, ask the user to run Fusion's simulation with collision checking on each setup.
 
@@ -310,6 +314,9 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
 - Never ask Fusion to generate a toolpath that is still valid: it opens a "No operation needs to be generated" message box, which blocks every later call until someone presses OK. `generate` asks only for toolpaths that are missing or out of date.
 - Never start a thread, or fire custom events, from a script to watch Fusion. A thread that fired a custom event every 10 s, to report on the midplate's toolpaths while they generated, crashed Fusion, and `fireCustomEvent` returned False in scripts the MCP server runs. Watch from outside with `status`, one short read-only call at a time.
 - Keep an edit that deletes what operations refer to, such as their sketch points or other operations, in a call of its own, and start generating in the next call. One call that recreated the midplate's entry points and their drilling, then started generating, crashed Fusion.
+- An operation whose generation fails can leave the ones after it pending for good, with no toolpath and none on the way.
+  On the midplate's bottom, a failed "Pocket corners 2" held up the whole setup.
+  Clear the setup's toolpaths with `cam.clearToolpath(setup)`, fix the failed operation, and run `generate` again.
 - Don't make Fusion regenerate one operation over and over in a call, as when trying a parameter at several values: one that regenerated three chamfers at nine tip offsets each kept Fusion busy for 45 minutes, until it was stopped. Bound every wait for a toolpath, as `generate` does, and try a few values per call.
 - A call that may run past a minute, such as `build` on a large part, should write what it prints to a file, with `faulthandler` on, so that a crash still leaves the Python line it crashed at:
 
@@ -352,7 +359,11 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
    - Add `-Recover <name>` to open the kept entry whose file name starts with `<name>`, such as the user's document, instead: it waits until Fusion shows it, and lists every entry with the time it was saved. Alone, it does the same in a running Fusion.
      The recovered document is a new, unsaved one named `<name> (~recovered)`, with a new `creationId`, and holds what Fusion had autosaved when it crashed. Check what it holds before going on, and save it only when the user asks.
 3. Open the part again, make a new throwaway copy where one was lost, and go on from the step that crashed.
-4. If it was a call that crashed, read the `faulthandler` file it wrote: its first lines name the Python line Fusion crashed at. A crash that comes back at the same line is a bug in the skill: fix it (see "Improving the skill"). It may follow an update: Fusion updates itself when it starts, and the version number (`app.version`) and the `webdeploy` folder in the trace change. Fusion 2706.1.14 crashed with an access violation where `build` set a height's reference geometry, or an open chain of sketch curves, on an operation's input; `build` now sets those on the operation once it is made. To find such a line, log each operation's name to a file before `Builder.make` makes it, and apply a doubtful selection to a throwaway operation one variant at a time, logging each before Fusion runs it.
+4. If it was a call that crashed, read the `faulthandler` file it wrote: its first lines name the Python line Fusion crashed at.
+   A crash that comes back at the same line is a bug in the skill: fix it (see "Improving the skill").
+   It may follow an update: Fusion updates itself when it starts, and the version number (`app.version`) and the `webdeploy` folder in the trace change.
+   Fusion 2706.1.14 crashed with an access violation where `build` set a height's reference geometry, or an open chain of sketch curves, on an operation's input; `build` sets those on the operation once it is made.
+   To find such a line, log each operation's name to a file before `Builder.make` makes it, and apply a doubtful selection to a throwaway operation one variant at a time, logging each before Fusion runs it.
 5. On the 78 × 130 mm portaPLUTO midplate, Fusion crashed with an access violation in `applyCurveSelections`, at the bottom setup's passes along open pockets' walls, when `build` ran again in a document that already had a build. Each time, `build` in a fresh copy of the part ran through, so build a large part in a fresh copy: import the part again (`importManager.importToNewDocument`) rather than build twice in one document.
 
 **API facts the skill relies on.**
@@ -378,7 +389,16 @@ Then, unless the user asks to skip it, check the toolpaths by Fusion's simulatio
 How each feature is cut is in [references/conventions.md](references/conventions.md). The skill leaves these undone or imperfect, and `build` warns about each one it meets:
 
 - **The machining axis** must be one of the design's axes: the top setup looks down at the face `top` names, and the bottom setup at the opposite face.
-- **Features it does not cut:** holes whose axis does not run along Z; holes closed at both ends, or that no tool in the library fits; openings through the part with something in them partway down; an opening whose walls stop at pocket floors on each side is cut as a window when the space over it is empty all the way through; pockets with no room even for the 1 mm end mill's entry (0.55 mm round the centre), whose faces rule U1 then reports; sloped faces on the bottom face with one setup, and chamfers there too. Sloped faces elsewhere are cut, but the ball's edge stays inside the outline cut's slot, so a strip of a slope that runs out to the outline, about as wide as the ball's radius times the sine of the slope, keeps the roughing's 0.2 mm.
+- **Features it does not cut:**
+  - holes whose axis does not run along Z;
+  - holes closed at both ends, or that no tool in the library fits;
+  - a round through hole too deep for its drill even from both sides (over 12.1 mm for the 3.175 mm drill), which no small end mill reaches either;
+  - a gap between two walls narrower than the 1 mm end mill, which keeps its copper;
+  - a gap exactly as wide as an end mill, where Fusion finds that end mill nothing to cut, so `generate` suppresses the pass and lists it under `adjusted`;
+  - pockets with no room even for the 1 mm end mill's entry (0.55 mm round the centre), whose faces rule U1 then reports;
+  - sloped faces on the bottom face with one setup, and chamfers there too.
+
+  Sloped faces elsewhere are cut, but the ball's edge stays inside the outline cut's slot, so a strip of a slope that runs out to the outline, about as wide as the ball's radius times the sine of the slope, keeps the roughing's 0.2 mm.
 - **Inside corners** finish at the radius of the smallest end mill that fits: R0.5 with the 1 mm end mill.
 - **Burrs near walls:** the chamfering bit's body keeps it 1.59 mm, its radius, from a wall rising beside an edge, so the last 1.59 mm of an edge that runs into such a wall keep their burr.
 - **Pockets open to the side:** a pass `build` cannot make is left out; tell the user where copper stays, as the simulated stock shows. In stock of the part's own size, `build` refuses a pocket open to a side the vise grips.

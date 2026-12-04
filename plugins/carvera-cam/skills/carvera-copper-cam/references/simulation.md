@@ -54,7 +54,7 @@ python <SCRIPTS>\sim_check.py <scratch>\part.stl <scratch>\stock.stl
 
 `compare` takes several stocks too, and compares the part with what they share, as for stocks saved one setup at a time.
 
-It takes a few seconds for a 30 × 20 mm part at the default 0.05 mm grid; pass `pitch` (in `compare(args)`) to coarsen it for a large part.
+It takes a few seconds for a 30 × 20 mm part at the default 0.05 mm grid, and 2.5 min for the 78 × 130 mm midplate; pass `pitch` (in `compare(args)`) to coarsen it for a large part.
 
 To find where an issue starts, simulate some of a setup's operations alone, from the uncut stock, with `operations`: `simulate({'setup': 'Top (carvera-cam)', 'operations': ['Outline', 'Tab entry holes']})`.
 An issue that goes away when an earlier operation is left out comes from the stock that operation leaves.
@@ -65,22 +65,45 @@ A simulation that hangs can be closed with Escape in Fusion's window, but that l
 Switch back with `ui.workspaces.itemById('CAMEnvironment').activate()`.
 If the layout sketch's points have gone invalid after that, run `build` again.
 
+## Before the deburrs
+
+Compare the part with the stock as it is before the deburrs, as well as with the finished stock.
+The part's model has no deburr chamfers, so in the finished stock each chamfer is overcut, and it cuts away any sliver left along its edge, which the comparison then cannot see.
+Before the deburrs, the stock shows those slivers, and an overcut along an edge is a real cut into the part.
+
+`simulate`'s `deburrs: False` leaves out the deburrs, the 2D chamfers named `Deburr…`, and keeps the design's own chamfers (`Chamfers…`), which the model has.
+The operations after a deburr still run, so the stock saved at the end is the part as it would be without them:
+
+```python
+def run(_context: str):
+    runpy.run_path(SCRIPTS + r'\sim_check.py')['simulate']({'setup': 'all', 'deburrs': False})
+```
+
+Save its stock with `sim_ui.ps1 -Stl`, and compare it with the part.
+With snip-off tabs, the bottom setup's stock is the top setup's stock without the deburrs, made as "Snip-off tabs" says; simulate the bottom setup with `deburrs: False` too, save its stock, and compare it with the part.
+
+Every region of copper left in this comparison is a finding, except those the table under "Reading the comparison" lists; fix the toolpath that should have cut it.
+Read the issues from the simulations with the deburrs, since only they run what the programs run.
+
 ## Snip-off tabs
 
 With snip-off tabs (conventions.md, "Snip-off tabs"), the setups cannot be simulated together.
 The bottom setup holds the part alone, cut out of the stock, while Fusion's simulation keeps the stock round it.
-So the bottom setup's stock is the part as the top setup's simulation leaves it:
+So the bottom setup's stock is the part as the top setup's simulation leaves it, without the deburrs or the tabs, the lab's choice:
 
-1. Simulate the top setup on its own, and save its stock with `sim_ui.ps1 -Stl <scratch>\stock_top.stl`.
-2. Run `bottom_stock` (not read-only): it cuts that stock off at the part's box, imports what is left as a hidden mesh body, `carvera-cam snipped part`, and makes it the bottom setup's stock.
+1. Turn the tabs off in the top setup's "Outline through (6 mm)" (its `group_tabs` parameter to `false`), and generate it again.
+   Without tabs the part comes away from the stock in the simulation, and so does a slug of copper held by tabs inside a through opening, as when the operator snips them.
+2. Simulate the top setup on its own with `deburrs: False`, and save its stock with `sim_ui.ps1 -Stl <scratch>\stock_top.stl`.
+3. Turn the tabs back on (`group_tabs` to `true`) and generate the outline again, since the program needs them.
+4. Run `bottom_stock` (not read-only): it cuts that stock off at the part's box, keeps the largest piece, which drops such slugs, imports it as a hidden mesh body, `carvera-cam snipped part`, and makes it the bottom setup's stock.
 
    ```python
    def run(_context: str):
        runpy.run_path(SCRIPTS + r'\carvera_cam.py')['bottom_stock']({'stl': r'<scratch>\stock_top.stl'})
    ```
 
-3. Run `generate` again, since the bottom setup's toolpaths now start from that stock.
-4. Simulate the bottom setup on its own, and save its stock: it is the finished part, to compare with the part's STL.
+5. Run `generate` again, since the bottom setup's toolpaths now start from that stock.
+6. Simulate the bottom setup on its own, and save its stock: it is the finished part, to compare with the part's STL.
 
 **Deburrs that rub the stock.** `generate` leaves out of each deburr the edges where the chamfering bit's body would meet copper the cuts leave, from `check_cam.py`'s model of that copper (rule DB4).
 That model misses some copper: on the portaPLUTO midplate, a ledge 0.8 mm wide along a wall, which no end mill reaches, kept copper up to 2.5 mm high, and the simulation flagged the deburr beside it (`Stock+Shoulder`).
@@ -107,6 +130,19 @@ It reports two kinds of region, each with its volume, area, deepest difference a
 Regions narrower than 0.1 mm or smaller than 0.001 mm³ are only counted (`*_small_regions`, `*_small_volume_mm3`): along each wall the two meshes facet the curve differently, which leaves strips one grid column wide.
 Differences under 0.02 mm along Z are the simulation's own accuracy and are left out.
 
+Those one-column strips can also hide a sliver: a skin of copper on a wall thinner than 0.1 mm.
+So `compare` also cuts the part and the stock every 0.1 mm up the part (`sliver_dz`), and measures how far the stock's outline stands off the part's at each height.
+Copper standing 0.08 mm (`sliver_tol`) to 0.15 mm off a wall is a sliver, listed under `slivers` with its thickness, greatest and mean, its Z range, its footprint and its volume.
+Slices 0.1 mm apart meet every sliver taller than 0.1 mm.
+The threshold is above the simulated stock's own error: Fusion saves the stock as flat facets, which stand up to 0.07 mm inside a curved wall the toolpath cuts true.
+On the portaPLUTO midplate, R3 and R5 corners whose posted toolpath came within 0.014 mm of the wall showed skins of 0.04 to 0.07 mm in the stock.
+The same slices find a fin: copper that stands clear of every wall, where the part is empty, and is 0.15 mm or less across.
+A pass that stops at a pocket's open edge leaves such a fin along the edge.
+A fin has no curved wall behind it for the facets to stand off, so it is listed at any thickness.
+On a test plate, fins 0.06 mm and 0.10 mm thick along an open edge were each listed with their thickness and, to within 1%, their volume; a 0.14 mm fin was listed under `left`.
+A sliver inside a region listed under `left`, such as a slope's scallops, is left out of `slivers`.
+Every sliver is a finding.
+
 A region is a connected patch of columns, so a deburr chamfer round an island's top and a sliver at the island's wall can join into one region whose `depth_mm` is the wall's height; look at its `z_mm` and place before calling it a wall cut back.
 
 Some differences are by design; match each region against `build`'s warnings and the features from `analyze`:
@@ -116,7 +152,7 @@ Some differences are by design; match each region against `build`'s warnings and
 | overcut, through the part, about 0.2 mm wide round a hole | a thread milled into a hole modelled at its minor diameter |
 | overcut, a cone below a blind hole's bottom, as deep as the drill's point | a blind drilled hole without a modelled point |
 | overcut, a cone 1.59 mm across and 0.37 mm deep in a pocket floor | a pocket entry hole's dimple |
-| overcut, 0.1–0.2 mm deep along an edge | the deburr chamfer |
+| overcut, 0.1–0.2 mm deep along an edge | the deburr chamfer, in the finished stock only (see "Before the deburrs") |
 | left, in an inside corner, out to the corner radius of the smallest end mill that fits | a sharp or tight inside corner |
 | left, a hole's width across, part of the way up the part, under a hole not along Z | a hole into the part's side, which `build` warns that nothing cuts |
 | left, a wedge along an edge, as wide as the face is across | a sloped face other than a 45° chamfer up to 1.4375 mm wide, such as a chamfer at another angle, which `build` warns that nothing cuts |

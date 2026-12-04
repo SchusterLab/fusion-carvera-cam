@@ -336,13 +336,9 @@ def _near(cols, n):
 def compare(args):
     """Compare simulated-stock STLs with a part STL; prints and returns a JSON report.
 
-    args: stock (a path, or a list of paths: the stock each setup's own simulation left,
-    whose intersection is what all of them leave, since each only removes copper), part
-    (path), pitch (mm, default 0.05), tol (mm, default 0.02: smaller
-    differences along Z are the simulation's own accuracy), margin (mm round the part's
-    footprint, default 1), min_volume (mm3, default 0.001) and min_width (mm, default 0.1:
-    a region one column wide is where the two meshes facet a wall differently), below
-    either of which a region is only counted, max_regions (default 40).
+    args: stock (a path, or a list of paths: the stock each setup's own simulation left, whose intersection is what all of them leave, since each only removes copper), part (path), pitch (mm, default 0.05), tol (mm, default 0.02: smaller differences along Z are the simulation's own accuracy), margin (mm round the part's footprint, default 1), min_volume (mm3, default 0.001) and min_width (mm, default 0.1: a region one column wide is where the two meshes facet a wall differently), below either of which a region is only counted, max_regions (default 40), and sliver_dz (mm, default 0.1), the spacing of the slices that find the slivers on the walls (_wall_slivers): every sliver taller than that, and sliver_tol (mm, default 0.08), the thinnest sliver reported: the stock Fusion's simulation saves is flat facets, which stand up to 0.07 mm inside a curved wall the toolpath cuts true (on the portaPLUTO midplate, R3 and R5 corners whose posted toolpath came within 0.014 mm).
+
+    'slivers' lists the copper thinner than min_width, which the regions leave out: a skin on a wall, and a fin standing clear of every wall, as at a pocket's open edge; except where it lies in a listed 'left' region.
     """
     paths = args['stock'] if isinstance(args['stock'], (list, tuple)) else [args['stock']]
     stocks, part = [read_stl(p) for p in paths], read_stl(args['part'])
@@ -403,6 +399,27 @@ def compare(args):
                 'xy_extent_mm': [round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2)],
             })
         report[name + '_more_regions'] = max(0, len(big) - max_regions)
+    # slivers on the walls: of the stock all the setups leave, so with several stocks only where each of them keeps the copper
+    dz = float(args.get('sliver_dz', 0.1))
+    stol = float(args.get('sliver_tol', 0.08))
+    def air(x, y, z):
+        # within the margin of the part's footprint, and outside the part at z
+        key = (int(round((x - g.x0) / h)), int(round((y - g.y0) / h)))
+        a = intervals(ph.get(key, [])) if key in near else None
+        return a is not None and not any(lo - tol <= z <= hi + tol for lo, hi in a)
+    per = [_wall_slivers(part, st, dz, h, stol, max(stol, min_width) + h, 0.5, air) for st in stocks]
+
+    def overlaps(a, b, pad=0.1):
+        return not (a[2] + pad < b[0] or b[2] + pad < a[0] or a[3] + pad < b[1] or b[3] + pad < a[1])
+    slivers = [r for r in per[0]
+               if all(any(overlaps(r['xy_extent_mm'], q['xy_extent_mm']) and
+                          r['z_mm'][0] < q['z_mm'][1] and q['z_mm'][0] < r['z_mm'][1] for q in other)
+                      for other in per[1:])
+               and not any(overlaps(r['xy_extent_mm'], q['xy_extent_mm']) for q in report['left'])]
+    report['sliver_dz_mm'], report['sliver_tol_mm'] = dz, stol
+    report['slivers_volume_mm3'] = round(sum(r['volume_mm3'] for r in slivers), 4)
+    report['slivers'] = slivers[:max_regions]
+    report['slivers_more'] = max(0, len(slivers) - max_regions)
     print(json.dumps(report, indent=1))
     return report
 
@@ -466,16 +483,11 @@ def _cam():
 def simulate(args):
     """In Fusion: start Simulate with Machine on one setup, with its Issues panel open.
 
-    args: setup (its name), or "all" for every setup together; operations (optional),
-    names of some of a setup's operations to simulate alone, from the uncut stock, to
-    find where an issue starts or what the stock is like before an operation. Read the
-    issues one setup at a time: with several selected, Fusion warns that their work
-    offsets differ and reports collisions with the fixture that the setups' own
-    simulations do not have. Save the stock from all the setups together, which leaves
-    the part they cut between them; ignore that simulation's issues, which only the
-    collision checks get wrong. With a simulation open, Fusion refuses
-    this script (it is not read-only): stop() that one first, in a call of its own. The
-    simulation opens after the script returns; sim_ui.ps1 then reads it.
+    args: setup (its name), or "all" for every setup together; operations (optional), names of some of a setup's operations to simulate alone, from the uncut stock, to find where an issue starts or what the stock is like before an operation; deburrs (default true), false to leave out the deburrs (2D chamfers named "Deburr..."), whose chamfers the part's model does not have, so that the stock compared with it shows every sliver they would cut away (simulation.md, "Before the deburrs").
+    Read the issues one setup at a time: with several selected, Fusion warns that their work offsets differ and reports collisions with the fixture that the setups' own simulations do not have.
+    Save the stock from all the setups together, which leaves the part they cut between them; ignore that simulation's issues, which only the collision checks get wrong.
+    With a simulation open, Fusion refuses this script (it is not read-only): stop() that one first, in a call of its own.
+    The simulation opens after the script returns; sim_ui.ps1 then reads it.
     """
     ui, cam = _cam()
     if args['setup'] == 'all':
@@ -491,6 +503,9 @@ def simulate(args):
         if missing:
             raise ValueError('no operations %s in %s' % (missing, args['setup']))
         ops = [o for o in ops if o.name in names]
+    deburrs = args.get('deburrs', True)
+    if not deburrs:
+        ops = [o for o in ops if not (o.strategy == 'chamfer2d' and o.name.startswith('Deburr'))]
     bad = [o.name for o in ops if not o.isToolpathValid]
     if bad:
         raise RuntimeError('generate these toolpaths first: %s' % bad)
@@ -500,13 +515,14 @@ def simulate(args):
     if ui.activeWorkspace.id != ws.id:
         ws.activate()
     ui.activeSelections.clear()
-    for x in ops if names else setups:
+    for x in ops if names or not deburrs else setups:
         ui.activeSelections.add(x)
     ui.commandDefinitions.itemById(SIM_COMMANDS[0]).execute()
     ui.commandDefinitions.itemById('SimulationIssues').execute()
     # An operation Fusion generated but found nothing to cut has no toolpath; the
     # simulation passes over it.
     print(json.dumps({'simulating': [s.name for s in setups],
+                      'operations': len(ops),
                       'empty': [o.name for o in ops if not o.hasToolpath]}))
 
 
@@ -517,6 +533,135 @@ def stop(args):
     if was in SIM_COMMANDS:
         ui.commandDefinitions.itemById('SimulationStop').execute()
     print(json.dumps({'stopped': was in SIM_COMMANDS}))
+
+
+def _section(tris, z):
+    """The mesh cut at height z: [(x0, y0, x1, y1, nx, ny)], each segment with its triangle's outward normal in the plane (unit), from the vertex order."""
+    out = []
+    for a, b, c in tris:
+        pts = []
+        for p, q in ((a, b), (b, c), (c, a)):
+            if (p[2] - z) * (q[2] - z) < 0:
+                u = (z - p[2]) / (q[2] - p[2])
+                pts.append((p[0] + u * (q[0] - p[0]), p[1] + u * (q[1] - p[1])))
+        if len(pts) != 2:
+            continue
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        nx, ny = uy * vz - uz * vy, uz * vx - ux * vz
+        k = math.hypot(nx, ny)
+        if k < 1e-12:
+            continue
+        out.append((pts[0][0], pts[0][1], pts[1][0], pts[1][1], nx / k, ny / k))
+    return out
+
+
+def _wall_slivers(part, stock, dz, step, tol, reach, cell, air=None):
+    """Copper left thinner than compare()'s grid can show: its vertical rays
+    find such copper only as strips one column wide, which it counts as the
+    meshes' faceting. This cuts the part and the stock at heights `dz` apart
+    and walks the stock's outline every `step`. Two kinds of sliver show:
+    - a skin on a wall: the stock's outline stands off the part's outline into
+      the air by more than `tol` (the simulated stock's accuracy on a curved
+      wall) and up to `reach` (wider is a region compare() lists);
+    - a fin: the stock's outline stands farther than `reach` from every wall
+      of the part at that height, where air(x, y, z) says the part has none,
+      and the stock is no thicker than `reach` across there. A pass that stops
+      at a pocket's open edge leaves such a fin along the edge.
+    Slices dz apart meet every sliver taller than dz.
+    On the portaPLUTO midplate the 6 mm end mill left a skin 0.04 to 0.07 mm
+    thick in R3 corners, its own radius, the whole height of the cut.
+    Returns the slivers, each with its thickness (max and mean), its height
+    range, its footprint and an estimate of its volume, largest first."""
+    (_, _, z0), (_, _, z1) = bounds(part)
+    zs, z = [], z0 + dz * 0.5 + 0.0071
+    while z < z1:
+        zs.append(z)
+        z += dz
+    pts = []
+    for z in zs:
+        P = _section(part, z)
+        if not P:
+            continue
+        buckets = {}
+        for s in P:
+            for i in range(int(math.floor(min(s[0], s[2]) / reach)) - 1,
+                           int(math.floor(max(s[0], s[2]) / reach)) + 2):
+                for j in range(int(math.floor(min(s[1], s[3]) / reach)) - 1,
+                               int(math.floor(max(s[1], s[3]) / reach)) + 2):
+                    buckets.setdefault((i, j), []).append(s)
+        S = _section(stock, z)
+        sb = {}
+        for s in S if air is not None else ():
+            for i in range(int(math.floor(min(s[0], s[2]) / reach)) - 1,
+                           int(math.floor(max(s[0], s[2]) / reach)) + 2):
+                for j in range(int(math.floor(min(s[1], s[3]) / reach)) - 1,
+                               int(math.floor(max(s[1], s[3]) / reach)) + 2):
+                    sb.setdefault((i, j), []).append(s)
+
+        def across(x, y, nx, ny):
+            # how thick the stock is at (x, y) on its outline, along its inward normal; None beyond `reach`
+            best = None
+            for s in sb.get((int(math.floor(x / reach)), int(math.floor(y / reach))), ()):
+                ex, ey = s[2] - s[0], s[3] - s[1]
+                den = nx * ey - ny * ex
+                if abs(den) < 1e-12:
+                    continue
+                k = ((s[0] - x) * ey - (s[1] - y) * ex) / -den
+                u = ((s[0] - x) * ny - (s[1] - y) * nx) / den
+                if 1e-6 < k <= reach and -1e-9 <= u <= 1 + 1e-9 and (best is None or k < best):
+                    best = k
+            return best
+        for x0, y0, x1, y1, snx, sny in S:
+            n = max(1, int(math.hypot(x1 - x0, y1 - y0) / step))
+            for k in range(n):
+                t = (k + 0.5) / n
+                x, y = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                best = None
+                for s in buckets.get((int(math.floor(x / reach)), int(math.floor(y / reach))), ()):
+                    ex, ey = s[2] - s[0], s[3] - s[1]
+                    L2 = ex * ex + ey * ey
+                    u = 0.0 if L2 < 1e-18 else max(0.0, min(1.0, ((x - s[0]) * ex + (y - s[1]) * ey) / L2))
+                    qx, qy = s[0] + u * ex, s[1] + u * ey
+                    d = math.hypot(x - qx, y - qy)
+                    if best is None or d < best[0]:
+                        best = (d, (x - qx) * s[4] + (y - qy) * s[5])
+                # outside the part's wall, by its outward normal: copper left
+                if best is not None and tol < best[0] <= reach and best[1] > 0:
+                    pts.append((x, y, z, best[0], 1.0))
+                elif air is not None and (best is None or best[0] > reach) and air(x, y, z):
+                    # a fin: both its faces are walked, so each counts half
+                    thick = across(x, y, snx, sny)
+                    if thick is not None:
+                        pts.append((x, y, z, thick, 0.5))
+    cells = {}
+    for p in pts:
+        cells.setdefault((int(math.floor(p[0] / cell)), int(math.floor(p[1] / cell))), []).append(p)
+    seen, regs = set(), []
+    for c0 in cells:
+        if c0 in seen:
+            continue
+        stack, grp = [c0], []
+        seen.add(c0)
+        while stack:
+            c = stack.pop()
+            grp.extend(cells[c])
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    nb = (c[0] + di, c[1] + dj)
+                    if nb in cells and nb not in seen:
+                        seen.add(nb)
+                        stack.append(nb)
+        ds = [p[3] for p in grp]
+        regs.append({'thickness_max_mm': round(max(ds), 3),
+                     'thickness_mean_mm': round(sum(ds) / len(ds), 3),
+                     'z_mm': [round(min(p[2] for p in grp) - dz / 2, 2),
+                              round(max(p[2] for p in grp) + dz / 2, 2)],
+                     'xy_extent_mm': [round(min(p[0] for p in grp), 2), round(min(p[1] for p in grp), 2),
+                                      round(max(p[0] for p in grp), 2), round(max(p[1] for p in grp), 2)],
+                     'volume_mm3': round(sum(p[3] * p[4] for p in grp) * step * dz, 4)})
+    regs.sort(key=lambda r: -r['volume_mm3'])
+    return regs
 
 
 if __name__ == '__main__':
