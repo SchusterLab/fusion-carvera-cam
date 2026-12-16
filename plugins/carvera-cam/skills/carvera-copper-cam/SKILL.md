@@ -15,6 +15,46 @@ By default it then runs Fusion's simulation of each setup, reads the collisions 
 A 2.5-axis part is one whose features are all reached straight down the Z axis from the top or from the bottom: pockets, holes, outlines and through windows.
 The skill does not cut side features, undercuts or 3D surfaces.
 
+## Multiple parts on one plate
+
+When the stock stays intact between sites, make a master Fusion design in the
+job project. Locate the actual bodies in a single plate frame, including the Z
+allowance for parts of different thickness. Record the physical flip axis,
+datum A for XY, datum B for angular alignment, and the untouched Z reference
+for each face. A two-hole alignment requires an operator or a separately
+validated probing cycle.
+
+Use `scripts/native_stages.py` inside Fusion. Call `build_site` for each placed
+body with its own site label and a fresh generator namespace. It builds editable
+operations and defers NC program creation. Assign each operation to exactly
+one ordered stage with `program`. Preserve machining dependencies within each
+site. Split stages at the flip, a required ATC reload, or the glue-and-release
+step. Record the physical cutters and slot numbers for each stage, including
+separate rough and fresh finish cutters of identical diameter. Use `assign_slot`
+for stage-specific tool numbering and retain the cutting preset.
+
+For the pinned Carvera post, `plate_post` takes the verified travel clearance
+in mm. Use native Manual NC Stop operations at operator interventions. Read
+back the NC operation order, generate the toolpaths and post each NC program
+directly from Fusion. Check the emitted pause locations, tool selection and
+Z-only retract before XY travel, as well as cuts, feeds, speeds, fixture
+clearance and stock reference. Recheck after tool or geometry edits.
+Run the machine simulations on the job geometry. For the Windows helper,
+batch simulated-stock exports while the Fusion canvas is unobstructed.
+Record which simulations and exports completed.
+
+Save and reopen the master before delivery. Verify that every cutting
+operation retains its geometry selections and can regenerate and post.
+Fusion can retain a cached toolpath after a hole face or height reference
+has gone missing. Check each bottom finishing footprint against its site
+and the requested face depth. A valid Fusion toolpath can extend across the
+entire stock when the bottom finishing pocket is open.
+
+In posted-code checks, interpret S words in their command context.
+`M851 S100` sets accessory PWM. `M6 S` specifies shank size. Compare spindle
+RPM at cutting moves against the source CAM and require a positive explicit
+spindle speed on restart after an operator stop.
+
 ## Machining strategy
 
 The stock decides how the part is machined, and `build` works it out from the stock's size and the part's features:

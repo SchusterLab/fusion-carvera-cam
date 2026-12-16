@@ -7348,8 +7348,11 @@ def build(args):
         tab_ops = bottom_ops['tabs']
     if outline:
         programs.append((name + '_tabs', tab_ops))
-    for prog, ops in programs:
-        _nc_program(cam, prog, ops, post)
+    if args.get('create_nc_programs', True):
+        for prog, ops in programs:
+            _nc_program(cam, prog, ops, post)
+    else:
+        programs = []
     unreached = [h for h in a['holes'] if h['side'] == 'none']
     for h in unreached:
         warnings.append('hole %.2f mm at (%g, %g) is closed at both ends; skipped'
