@@ -2,6 +2,238 @@
  "data": [
   {
    "BMC": "carbide",
+   "description": "Makera Metal - 3.175*10mm",
+   "expressions": {
+    "tool_bodyLength": "max(tool_shoulderLength, (tool_overallLength - tool_holderGaugeLength -12.5 ))",
+    "tool_description": "'Makera Metal - 3.175*10mm'",
+    "tool_diameter": "3.175 mm",
+    "tool_fluteLength": "10 mm",
+    "tool_material": "'carbide'",
+    "tool_numberOfFlutes": "2",
+    "tool_overallLength": "38 mm",
+    "tool_productLink": "'https://www.makera.com/products/two-flute-ball-nose-bit-for-metal-1-8-shank?variant=43974827049185'",
+    "tool_shaftDiameter": "3.175 mm",
+    "tool_shoulderLength": "10 mm"
+   },
+   "geometry": {
+    "CSP": false,
+    "DC": 3.175,
+    "HAND": true,
+    "LB": 19,
+    "LCF": 10,
+    "NOF": 2,
+    "OAL": 38,
+    "SFDM": 3.175,
+    "assemblyGaugeLength": 25.5,
+    "shoulder-diameter": 3.175,
+    "shoulder-length": 10
+   },
+   "guid": "d7525bf2-4ab6-4337-9fab-0d405d7456b6",
+   "holder": {
+    "description": "Carvera ToolHolder",
+    "expressions": {
+     "tool_holderGaugeLength": "segment_3_height"
+    },
+    "gaugeLength": 6.5,
+    "guid": "5b6015ee-44cf-4a27-a549-a582f82fc88e",
+    "last_modified": 1763719656379,
+    "product-id": "",
+    "product-link": "",
+    "reference_guid": "22f27f10-4008-4840-8085-ebf47d806921",
+    "segments": [
+     {
+      "height": 6.5,
+      "lower-diameter": 7.5,
+      "upper-diameter": 7.5
+     },
+     {
+      "height": 0.5,
+      "lower-diameter": 9,
+      "upper-diameter": 10
+     },
+     {
+      "height": 0.01,
+      "lower-diameter": 16.6,
+      "upper-diameter": 16.6
+     }
+    ],
+    "type": "holder",
+    "unit": "millimeters",
+    "vendor": "Makera"
+   },
+   "post-process": {
+    "break-control": false,
+    "comment": "",
+    "diameter-offset": 1,
+    "length-offset": 1,
+    "live": true,
+    "manual-tool-change": false,
+    "number": 0,
+    "turret": 0
+   },
+   "product-id": "",
+   "product-link": "https://www.makera.com/products/two-flute-ball-nose-bit-for-metal-1-8-shank?variant=43974827049185",
+   "start-values": {
+    "presets": [
+     {
+      "description": "carvera-cam's settings for C10100 copper, half hard (H02); aluminum 6063-T5 runs the same programs at 200% feed and spindle override.",
+      "expressions": {
+       "tool_coolant": "'disabled'",
+       "tool_feedCutting": "200 mmpm",
+       "tool_feedPlunge": "200 mmpm",
+       "tool_feedRamp": "300 mmpm",
+       "tool_rampAngle": "1.2 degrees",
+       "tool_spindleSpeed": "6000 rpm",
+       "tool_stepdown": "0.3 mm"
+      },
+      "f_n": 0.03333333333333333,
+      "f_z": 0.016666666666666666,
+      "guid": "789691a7-657a-5e91-b7da-bfa2472c70a5",
+      "material": {
+       "category": "all",
+       "query": "",
+       "use-hardness": false
+      },
+      "n": 6000,
+      "n_ramp": 6000,
+      "name": "Copper",
+      "ramp-angle": 1.2,
+      "stepdown": 0.3,
+      "stepover": 0.45357142857142857,
+      "tool-coolant": "disabled",
+      "use-stepdown": true,
+      "use-stepover": true,
+      "v_c": 59.847340050885556,
+      "v_f": 200,
+      "v_f_leadIn": 200,
+      "v_f_leadOut": 200,
+      "v_f_plunge": 200,
+      "v_f_ramp": 300,
+      "v_f_transition": 200
+     }
+    ]
+   },
+   "type": "ball end mill",
+   "unit": "millimeters",
+   "vendor": ""
+  },
+  {
+   "BMC": "carbide",
+   "description": "Makera Ball Endmill Metal - 6*18mm",
+   "expressions": {
+    "tool_bodyLength": "max(tool_shoulderLength, (tool_overallLength - tool_holderGaugeLength -12.5 ))",
+    "tool_description": "'Makera Ball Endmill Metal - 6*18mm'",
+    "tool_diameter": "6 mm",
+    "tool_fluteLength": "18 mm",
+    "tool_material": "'carbide'",
+    "tool_numberOfFlutes": "2",
+    "tool_overallLength": "50 mm",
+    "tool_productLink": "'https://global.makera.com/products/two-flute-ball-nose-bit-for-metal-6mm-shank'",
+    "tool_shaftDiameter": "6 mm",
+    "tool_shoulderLength": "18 mm"
+   },
+   "geometry": {
+    "CSP": false,
+    "DC": 6,
+    "HAND": true,
+    "LB": 31,
+    "LCF": 18,
+    "NOF": 2,
+    "OAL": 50,
+    "SFDM": 6,
+    "assemblyGaugeLength": 37.5,
+    "shoulder-diameter": 6,
+    "shoulder-length": 18
+   },
+   "guid": "f1935cf7-c059-43d7-a0ae-92c1b7c1c793",
+   "holder": {
+    "description": "Carvera ToolHolder",
+    "expressions": {
+     "tool_holderGaugeLength": "segment_3_height"
+    },
+    "gaugeLength": 6.5,
+    "guid": "dbac4089-97be-40b7-814c-d5ed05d83728",
+    "product-id": "",
+    "product-link": "",
+    "segments": [
+     {
+      "height": 6.5,
+      "lower-diameter": 7.5,
+      "upper-diameter": 7.5
+     },
+     {
+      "height": 0.5,
+      "lower-diameter": 9,
+      "upper-diameter": 10
+     },
+     {
+      "height": 0.01,
+      "lower-diameter": 16.6,
+      "upper-diameter": 16.6
+     }
+    ],
+    "type": "holder",
+    "unit": "millimeters",
+    "vendor": "Makera"
+   },
+   "post-process": {
+    "break-control": false,
+    "comment": "",
+    "diameter-offset": 1,
+    "length-offset": 1,
+    "live": true,
+    "manual-tool-change": false,
+    "number": 0,
+    "turret": 0
+   },
+   "product-id": "",
+   "product-link": "https://global.makera.com/products/two-flute-ball-nose-bit-for-metal-6mm-shank",
+   "start-values": {
+    "presets": [
+     {
+      "description": "carvera-cam's settings for C10100 copper, half hard (H02); aluminum 6063-T5 runs the same programs at 200% feed and spindle override.",
+      "expressions": {
+       "tool_coolant": "'disabled'",
+       "tool_feedCutting": "200 mmpm",
+       "tool_feedPlunge": "50 mmpm",
+       "tool_feedRamp": "300 mmpm",
+       "tool_rampAngle": "1.2 degrees",
+       "tool_spindleSpeed": "6000 rpm",
+       "tool_stepdown": "0.3 mm"
+      },
+      "f_n": 0.03333333333333333,
+      "f_z": 0.016666666666666666,
+      "guid": "f17fafca-70dd-5210-abf6-17a206c75cc7",
+      "material": {
+       "category": "all",
+       "query": "",
+       "use-hardness": false
+      },
+      "n": 6000,
+      "n_ramp": 6000,
+      "name": "Copper",
+      "ramp-angle": 1.2,
+      "stepdown": 0.3,
+      "stepover": 0.8571428571428572,
+      "tool-coolant": "disabled",
+      "use-stepdown": true,
+      "use-stepover": true,
+      "v_c": 113.09733552923255,
+      "v_f": 200,
+      "v_f_leadIn": 200,
+      "v_f_leadOut": 200,
+      "v_f_plunge": 50,
+      "v_f_ramp": 300,
+      "v_f_transition": 200
+     }
+    ]
+   },
+   "type": "ball end mill",
+   "unit": "millimeters",
+   "vendor": ""
+  },
+  {
+   "BMC": "carbide",
    "description": "Chamfering Bit - 1/8″ Shank",
    "expressions": {
     "tool_bodyLength": "max(tool_shoulderLength, (tool_overallLength - tool_holderGaugeLength -12.5 ))",

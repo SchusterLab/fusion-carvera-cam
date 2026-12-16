@@ -71,7 +71,7 @@ pitch = 0.4
 modelled_hole = 1.623
 drill = "1.7*9.6mm Drill"
 thread_mill = "Carvera M2 Threadmill"
-pitch_diameter_offset = 0.5
+pitch_diameter_offset = 0.45
 
 ["M2.5"]
 pitch = 0.45
@@ -81,13 +81,12 @@ thread_mill = "Carvera M2.5 Threadmill"
 pitch_diameter_offset = 0.6
 
 [M3]
-# The lab's standard, confirmed 2026-10-12. (holes-for-copper-finger drilled
-# 2.5 mm with a 0.5 mm offset; that is not the standard.)
+# The lab's standard: the 2.6 mm drill and a 0.5 mm pitch diameter offset.
 pitch = 0.5
 modelled_hole = 2.529
 drill = "2.6*8.2mm Drill"
 thread_mill = "Carvera M3 Threadmill"
-pitch_diameter_offset = 0.6
+pitch_diameter_offset = 0.5
 
 [M4]
 # No drill matches 3.332 mm, so the 3.175 mm drill opens the hole and the

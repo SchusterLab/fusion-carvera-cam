@@ -79,6 +79,33 @@ SMALL_ENDMILLS = [
 ]
 # matched by prefix: Fusion reads the inch mark (″) in this name differently
 CHAMFER = 'Chamfering Bit - 1/8'
+# Sloped faces other than the chamfers: roughed by a 3D adaptive clearing with
+# the 3.175 mm end mill, leaving SLOPE_ALLOWANCE (mm), then finished by parallel
+# passes of a ball end mill, build's `ball` (mm), stepping over as shown, which
+# leaves scallops about 3 um (3.175 mm) and 5 um (6 mm) high. The 6 mm one is
+# sold as Makera's "Two Flute Ball Nose Bit for Metal - 6mm".
+BALL_ENDMILLS = {'3.175': ('Makera Metal - 3.175*10mm', 0.2),
+                 '6': ('Makera Ball Endmill Metal - 6*18mm', 0.35)}
+SLOPE_ALLOWANCE = 0.2
+# Tools with a 6 mm shank, which the Carvera's tool changer does not take: they
+# go in by hand, so they get slots from T7 up (Tools.get), and each setup runs
+# them together (_fewest_changes counts a change to or from one as MANUAL_CHANGE
+# changes), as early as the operations they follow allow
+SHANK_6MM = {END_ENDMILLS[1][0], BALL_ENDMILLS['6'][0]}
+MANUAL_CHANGE = 100
+SLOPE_ROUGH = {'boundaryMode': "'selection'", 'boundaryContainment': "'outside'",
+               'boundaryOffset': '0mm', 'useStockToLeave': 'true', 'simpleStockToLeave': 'true',
+               'stockToLeave': '%gmm' % SLOPE_ALLOWANCE, 'optimalLoad': '0.5mm',
+               'maximumStepdown': '1mm'}
+# The ball's passes are bounded by where it touches the slopes, not by its
+# centre (Fusion's "Contact Point Boundary", boundaryConfineTool), so it cuts
+# the slopes right out to their edges and never runs past them into a tab or
+# the copper beyond. A centre boundary pulled in by the passes' overrun left a
+# strip of copper up to 0.4 mm thick along the edges of the portaPLUTO
+# midplate's slope, and containment 'outside' took the 6 mm ball 2.95 mm into a
+# tab (TB1).
+SLOPE_FINISH = {'boundaryMode': "'selection'", 'boundaryContainment': "'center'",
+                'boundaryConfineTool': 'true', 'boundaryOffset': '0mm'}
 # Tapped holes: the lab's pre-drilling and thread-milling recipe, per thread
 # size, lives in references/threads.toml, which is read on every run.
 THREADS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -255,10 +282,16 @@ def _thread_faces(design):
                 if hf.holeTapType != adsk.fusion.HoleTapTypes.TappedHoleTapType:
                     continue
                 name = hf.tappedHoleInfo.threadDesignation.split('x')[0]
+                # the modelled (minor) diameter, which the copies match even
+                # when the hole's own faces are gone, as when a mirror of the
+                # body into a new one is followed by removing the original:
+                # its sideFaces then fail with "InternalValidationError : xlBody"
+                radii.append((hf.holeDiameter.value / 2, name))
+            except Exception:
+                continue
+            try:
                 for f in hf.sideFaces:
                     out[f.tempId] = name
-                    if f.geometry.surfaceType == adsk.core.SurfaceTypes.CylinderSurfaceType:
-                        radii.append((f.geometry.radius, name))
             except Exception:
                 pass
         if radii:
@@ -339,31 +372,6 @@ def _hole_ends(h, top):
     return rim, bottom
 
 
-def _loop_clear(body, loop, z0, z1):
-    """Whether the space over a loop's inside, from z0 to z1 (cm), is empty of the
-    part: its walls can all run the whole height while something juts into the
-    opening from them partway up, such as a tongue over a pocket cut from the
-    other side. Samples a grid of points inside the loop at several heights."""
-    ring = _loop_ring(loop)
-    xs, ys = [q[0] for q in ring], [q[1] for q in ring]
-    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
-    step = max(0.02, math.sqrt((x1 - x0) * (y1 - y0) / 1500))
-    nz = max(2, min(8, int((z1 - z0) / 0.025)))
-    zs = [z0 + (z1 - z0) * (k + 0.5) / nz for k in range(nz)]
-    inside = adsk.fusion.PointContainment.PointInsidePointContainment  # on a wall is clear
-    y = y0 + step / 2
-    while y < y1:
-        x = x0 + step / 2
-        while x < x1:
-            if _inside(ring, x, y):
-                for z in zs:
-                    if body.pointContainment(adsk.core.Point3D.create(x, y, z)) == inside:
-                        return False
-            x += step
-        y += step
-    return True
-
-
 def _is_groove(face):
     """Whether a concave full cylinder is the outer wall of a groove, not a hole:
     the floor at its closed end, facing into it, has something standing up in it,
@@ -427,24 +435,42 @@ def _is_vertical_plane(face):
     return isinstance(face.geometry, adsk.core.Plane) and abs(_normal(face).z) < 1e-6
 
 
+CORNER_CUSP = 0.05  # mm: copper an end mill may leave in an obtuse inside corner
+
+
 def _sharp_inside_corner(body, w1, w2, edge):
-    """Two vertical planar walls meeting at a vertical edge: is the corner concave?"""
+    """Two vertical walls, flat or curved, meeting at a vertical edge: None where the corner is not concave, or the walls are tangent; else the radius (mm) of the largest end mill that leaves no more than CORNER_CUSP of copper in it, which is 0 at a corner of 120 degrees or less.
+    An end mill of radius r stands r (1 / sin(a / 2) - 1) off a corner of angle a."""
     g = edge.geometry
     mid = adsk.core.Point3D.create((g.startPoint.x + g.endPoint.x) / 2,
                                    (g.startPoint.y + g.endPoint.y) / 2,
                                    (g.startPoint.z + g.endPoint.z) / 2)
-    n1, n2 = _normal(w1), _normal(w2)
+
+    def normal(w):
+        if _is_vertical_plane(w):
+            return _normal(w)
+        ok, n = w.evaluator.getNormalAtPoint(mid)
+        return n if ok else None
+    n1, n2 = normal(w1), normal(w2)
+    if n1 is None or n2 is None:
+        return None
     if abs(n1.dotProduct(n2)) > 0.999:
-        return False
+        return None
     step = 0.002  # 20 um
     p = adsk.core.Point3D.create(mid.x + step * (n1.x - n2.x), mid.y + step * (n1.y - n2.y), mid.z)
-    return body.pointContainment(p) == adsk.fusion.PointContainment.PointInsidePointContainment
+    if body.pointContainment(p) != adsk.fusion.PointContainment.PointInsidePointContainment:
+        return None
+    a = math.pi - math.acos(max(-1.0, min(1.0, n1.dotProduct(n2))))  # the corner's angle
+    if a <= math.radians(120):
+        return 0.0
+    return CORNER_CUSP / (1 / math.sin(a / 2) - 1)
 
 
 def _floor_corner_radius(floor, upward, body):
     """Smallest inside-corner radius of the vertical walls around a floor face (mm).
 
     Returns 0.0 for a sharp inside corner and None when there are no inside corners.
+    Where two walls meet at an obtuse angle, the corner counts as the radius of the largest end mill that cuts it to within CORNER_CUSP (_sharp_inside_corner).
     """
     rmin = None
     fz = floor.pointOnFace.z
@@ -461,22 +487,23 @@ def _floor_corner_radius(floor, upward, body):
             r = mm(w.geometry.radius)
             rmin = r if rmin is None else min(rmin, r)
     wall_ids = {w.tempId for w in walls}
+    # two walls meeting at an angle, flat or curved: two R3 arcs that cross, as where a fillet meets a deeper wall's arc, leave copper at their corner too (on the portaPLUTO midplate's bottom, 0.3 mm^3 where they met at 153 degrees)
+    vertical = lambda w: _is_vertical_plane(w) or _is_vertical_cylinder(w)
     for w in walls:
-        if not _is_vertical_plane(w):
+        if not vertical(w):
             continue
         for e in w.edges:
             g = e.geometry
             if not isinstance(g, adsk.core.Line3D) or abs(g.startPoint.z - g.endPoint.z) < EPS:
                 continue
             o = _other_face(e, w)
-            if o is not None and o.tempId in wall_ids and _is_vertical_plane(o):
-                if _sharp_inside_corner(body, w, o, e):
+            if o is not None and o.tempId in wall_ids and vertical(o):
+                r = _sharp_inside_corner(body, w, o, e)
+                if r == 0.0:
                     return 0.0
+                if r is not None:
+                    rmin = r if rmin is None else min(rmin, r)
     return rmin
-
-
-def _walls_of_loop(loop, face):
-    return [_other_face(e, face) for e in loop.edges]
 
 
 def _loop_ring(lp):
@@ -492,17 +519,50 @@ def _ring_area(ring):
     return abs(sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]))) / 2
 
 
-def _outline_loop(faces):
-    """The part's outline: the outer loop of the top or bottom face enclosing more area,
-    or of any other level face of the body that encloses more.
+_SILHOUETTES = {}  # body entityToken -> (loop, ring); keeps the temporary body alive
 
-    A pocket that opens to the side notches one face's loop; the other face's
-    loop is then the outline at the tabs' height. A part whose top and bottom
-    faces are small pads standing proud of a plate has the plate's floor as
-    its outline.
+
+def _silhouette_loop(body):
+    """The outer loop of the part's outline seen along Z, and its XY polygon (cm).
+
+    The outline is the union of the body's sections over its whole height (_sections).
+    A flat sloped face reaches furthest out at one of its ends, which lie at the heights that union takes, so it is the whole outline, also where a pocket open to the side notches every level face's loop at its own height.
+    Returns (None, None) if Fusion cannot make the union.
     """
-    best = None
+    # a temporary body, such as the turned copy analyze works on, has no entity
+    # token: key on the body's box and the sum of its vertices instead, which
+    # tells a body from a copy of it turned over in the same box
+    bb = body.boundingBox
+    vs = [v.geometry for v in body.vertices]
+    key = tuple(round(v, 5) for v in bb.minPoint.asArray() + bb.maxPoint.asArray()) + \
+        tuple(round(sum(getattr(p, c) for p in vs), 4) for c in 'xyz') + (body.faces.count,)
+    if key in _SILHOUETTES:
+        return _SILHOUETTES[key][1:]
+    union = _sections(body, bb.minPoint.z, bb.maxPoint.z)
+    if union is None or union.faces.count != 1:
+        return None, None
+    lp = [lp for lp in union.faces.item(0).loops if lp.isOuter][0]
+    _SILHOUETTES[key] = (union, lp, _loop_ring(lp))
+    return lp, _SILHOUETTES[key][2]
+
+
+def _outline_loop(faces):
+    """The part's outline: the outer loop of its silhouette seen along Z (see
+    _silhouette_loop); failing that, the outer loop of the top or bottom face
+    enclosing more area, or of any other level face of the body that encloses more.
+
+    A pocket that opens to the side notches the loop of every level face at its
+    height. A level face's loop then runs round the notch, inside the part at
+    other heights, and the tool cutting between the tabs along it runs into the
+    part, so the silhouette comes first. A part whose top and bottom faces are
+    small pads standing proud of a plate has the plate's outline as its outline.
+    """
     faces = list(faces)
+    if faces:
+        lp, ring = _silhouette_loop(faces[0].body)
+        if lp is not None:
+            return lp, ring
+    best = None
     if faces:
         ids = {f.tempId for f in faces}
         faces += [f for f in faces[0].body.faces if f.tempId not in ids and
@@ -578,13 +638,27 @@ def _steps_down(floor, upward, hole_ids):
     return False
 
 
-def _tab_points(a, width):
+# the number of holding tabs: four, and eight on a part whose longer side is
+# this long (mm) or more, such as the 78 x 130 mm portaPLUTO midplate; build's
+# "tabs" sets it
+TABS_8_FROM = 100.0
+
+
+def _tab_count(a, requested=None):
+    if requested:
+        return int(requested)
+    bb = a['body'].boundingBox
+    longer = max(bb.maxPoint.x - bb.minPoint.x, bb.maxPoint.y - bb.minPoint.y) * 10
+    return 8 if longer >= TABS_8_FROM - 1e-6 else 4
+
+
+def _tab_points(a, width, n=None):
     """Points (x, y in cm) along the tabs the layout will place, `width` cm wide."""
     faces = [f for f in (a['top_face'], a['bottom_face']) if f is not None]
     if not faces:
         return []
     pieces = _clockwise(_loop_pieces(_outline_loop(faces)[0]))
-    tabs = _place_tabs(pieces, width) or {}
+    tabs = _place_tabs(pieces, width, n or _tab_count(a), _slope_boxes(a)) or {}
     return [_point_on(pieces[i], c + width * (k / 4 - 0.5))
             for i, cs in tabs.items() for c in cs for k in range(5)]
 
@@ -732,8 +806,7 @@ def analyze_body(body, design=None, threads=None):
         threads = _thread_faces(design)
     bb = body.boundingBox
     ztop, zbot = bb.maxPoint.z, bb.minPoint.z
-    holes, floors, windows = [], [], []
-    partial = []  # (x, y) mm of openings that go through the part only in part
+    holes, floors = [], []
     hole_ids = set()
 
     for f in body.faces:
@@ -771,62 +844,6 @@ def analyze_body(body, design=None, threads=None):
             top_face = f
         if not up and depth < EPS and (bot_face is None or f.area > bot_face.area):
             bot_face = f
-        # through windows: inner loops whose walls all run down to the bottom of
-        # the part. A loop only some of whose walls go through, round pockets
-        # that stop at a floor, is no window: cut through along the whole loop,
-        # the window's contour would cut those floors away
-        if up:
-            for loop in f.loops:
-                if loop.isOuter:
-                    continue
-                walls = _walls_of_loop(loop, f)
-                if any(w is None or w.tempId in hole_ids for w in walls):
-                    continue
-                through = [_zrange(w)[0] <= zbot + EPS for w in walls]
-                if all(through) and not _loop_clear(body, loop, zbot, z):
-                    through = through[:-1] + [False]  # something stands in the opening
-                if any(through) and not all(through):
-                    lb = loop.boundingBox
-                    partial.append([mm((lb.minPoint.x + lb.maxPoint.x) / 2),
-                                    mm((lb.minPoint.y + lb.maxPoint.y) / 2)])
-                if all(through):
-                    rmin = None
-                    for w in walls:
-                        if _is_vertical_cylinder(w) and _is_concave_cylinder(w):
-                            r = mm(w.geometry.radius)
-                            rmin = r if rmin is None else min(rmin, r)
-                    windows.append({'face': f, 'loop': loop, 'z': mm(z),
-                                    'depth': mm(z - zbot), 'corner_radius': rmin,
-                                    'walls': {w.tempId for w in walls}})
-
-    # and windows seen from below: the inner loops of a floor facing down whose walls
-    # run up to the top (a part turned over has these), cut from the top face down
-    for f in [fl['face'] for fl in floors if fl['side'] == 'bottom']:
-        for loop in f.loops:
-            if loop.isOuter:
-                continue
-            walls = _walls_of_loop(loop, f)
-            if any(w is None or w.tempId in hole_ids for w in walls):
-                continue
-            ids = {w.tempId for w in walls}
-            if any(ids & wd['walls'] for wd in windows):
-                continue
-            through = [_zrange(w)[1] >= ztop - EPS for w in walls]
-            if all(through) and not _loop_clear(body, loop, f.pointOnFace.z, ztop):
-                through = through[:-1] + [False]  # something stands in the opening
-            if any(through) and not all(through):
-                lb = loop.boundingBox
-                partial.append([mm((lb.minPoint.x + lb.maxPoint.x) / 2),
-                                mm((lb.minPoint.y + lb.maxPoint.y) / 2)])
-            if not all(through):
-                continue
-            rmin = None
-            for w in walls:
-                if _is_vertical_cylinder(w) and _is_concave_cylinder(w):
-                    r = mm(w.geometry.radius)
-                    rmin = r if rmin is None else min(rmin, r)
-            windows.append({'face': f, 'loop': loop, 'z': mm(ztop), 'depth': mm(ztop - zbot),
-                            'corner_radius': rmin, 'walls': ids})
 
     # pockets open to the side of the part: the tool reaches them sideways, so the
     # tabs must not sit at their height
@@ -843,18 +860,158 @@ def analyze_body(body, design=None, threads=None):
 
     chamfers, sloped = _slopes(body)
     _join_floors(floors)
+    _widest_tools(body, floors)
     return {
         'body': body,
         'size': [mm(bb.maxPoint.x - bb.minPoint.x), mm(bb.maxPoint.y - bb.minPoint.y),
                  mm(ztop - zbot)],
         'ztop': mm(ztop), 'zbot': mm(zbot),
-        'holes': holes, 'floors': floors, 'windows': windows,
+        'holes': holes, 'floors': floors, 'windows': _windows(body, holes, floors),
         'side_holes': _side_holes(body),
-        'partial_windows': [list(q) for q in sorted({(round(x, 2), round(y, 2))
-                                                     for x, y in partial})],
         'chamfers': chamfers, 'sloped_faces': sloped,
         'top_face': top_face, 'bottom_face': bot_face,
     }
+
+
+GAP_FIT = 0.02  # mm: how much narrower than an end mill a gap it fits may measure
+
+
+def _widest_tools(body, floors):
+    """Give each pocket floor its `tool`: the width (mm) of the widest end mill of the library that fits every gap between two walls of the pocket down to that floor (_cut_whole, across), or 0.0 where none does.
+    The pocket is the area the part leaves empty from its face down to the floor.
+    The floor's `corner_radius` covers its corners."""
+    pockets = [f for f in floors if f['role'] == 'pocket']
+    if not pockets:
+        return
+    bb = body.boundingBox
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    whole = _sections(body, bb.minPoint.z, bb.maxPoint.z)
+    outline = _loop_face([l_ for l_ in whole.faces.item(0).loops if l_.isOuter][0]) \
+        if whole is not None and whole.faces.count == 1 else None
+    widths = [ENDMILL_D] + [t[1] for t in SMALL_ENDMILLS]
+    for f in pockets:
+        f['tool'] = ENDMILL_D
+    if outline is None:
+        return
+    for side, d in sorted({(f['side'], round(f['depth'], 4)) for f in pockets}):
+        lo, hi = ((bb.maxPoint.z - d / 10, bb.maxPoint.z) if side == 'top' else
+                  (bb.minPoint.z, bb.minPoint.z + d / 10))
+        copper = _sections(body, lo, hi)
+        empty = tb.copy(outline)
+        if copper is None or not tb.booleanOperation(
+                empty, copper, adsk.fusion.BooleanTypes.DifferenceBooleanType):
+            continue
+        found = {}
+        for f in pockets:
+            if f['side'] != side or abs(f['depth'] - d) > 1e-4:
+                continue
+            k = next((k for k in range(empty.faces.count)
+                      if _face_holds(empty.faces.item(k), f['face'].pointOnFace)), None)
+            if k is None:
+                continue
+            if k not in found:
+                g = empty.faces.item(k)
+                walls = _Edges((), chains=_wall_chains(g, copper))
+                found[k] = next((w for w in widths if _cut_whole(
+                    g, [g], copper, walls, w / 20, GAP_FIT, across=True)), 0.0)
+            f['tool'] = found[k]
+
+
+def _wall_chains(face, copper):
+    """The walls round a flat region, as polylines (cm), their curves sampled every 0.05 mm: the pieces of its loops with copper (a flat body) behind them.
+    The rest of its edge lies on the part's outline, where nothing stands."""
+    e, out = 0.002, []
+    for lp in face.loops:
+        for pc in _loop_pieces(lp):
+            p, q = _point_on(pc, pc['len'] / 2 - min(1e-3, pc['len'] / 4)), \
+                _point_on(pc, pc['len'] / 2 + min(1e-3, pc['len'] / 4))
+            n = math.hypot(q.x - p.x, q.y - p.y) or 1.0
+            m = _point_on(pc, pc['len'] / 2)
+            nx, ny = -(q.y - p.y) / n, (q.x - p.x) / n
+            if _on_any(copper, m.x + nx * e, m.y + ny * e) or \
+                    _on_any(copper, m.x - nx * e, m.y - ny * e):
+                k = 1 if isinstance(pc['edge'].geometry, adsk.core.Line3D) else                     max(8, int(pc['len'] / 0.005))
+                out.append([(v.x, v.y) for v in (_point_on(pc, pc['len'] * i / k)
+                                                 for i in range(k + 1))])
+    return out
+
+
+def _windows(body, holes, floors):
+    """The openings through the part that are not round holes: the inner loops of its outline seen along Z, the union of its sections over its whole height (_sections).
+    However the walls round an opening are built, of one face's loop or of several faces', straight or stepped, it is a window where the part is empty all the way through.
+    Each has its `loop` and `face`, flat at z = 0 (of the temporary body `piece`), its smallest inside corner (_loop_corner_radius), and `under`: for each setup, how deep below that face of the part the window starts, at the floor of the pocket it opens in, or 0 at the face; `z` is that height seen from the top (mm)."""
+    bb = body.boundingBox
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    whole = _sections(body, bb.minPoint.z, bb.maxPoint.z)
+    out = []
+    for face in (whole.faces if whole is not None else []):
+        for lp in face.loops:
+            piece = None if lp.isOuter else _loop_face(lp)
+            if piece is None or _is_hole(piece.faces.item(0), holes):
+                continue
+            f = piece.faces.item(0)
+            out.append({'piece': piece, 'face': f, 'loop': [l_ for l_ in f.loops if l_.isOuter][0],
+                        'corner_radius': _loop_corner_radius(f.loops.item(0)),
+                        'under': {'top': 0.0, 'bottom': 0.0}})
+    if not out:
+        return out
+    outline = _loop_face([l_ for l_ in whole.faces.item(0).loops if l_.isOuter][0]) \
+        if whole.faces.count == 1 else None
+    for side in ('top', 'bottom'):
+        left = list(out)
+        for d in sorted({round(f['depth'], 4) for f in floors
+                         if f['side'] == side and f['role'] == 'pocket'}, reverse=True):
+            if not left or outline is None:
+                break
+            lo, hi = ((bb.maxPoint.z - d / 10, bb.maxPoint.z) if side == 'top' else
+                      (bb.minPoint.z, bb.minPoint.z + d / 10))
+            empty = tb.copy(outline)
+            copper = _sections(body, lo, hi)
+            if copper is not None and not tb.booleanOperation(
+                    empty, copper, adsk.fusion.BooleanTypes.DifferenceBooleanType):
+                continue
+            for w in list(left):
+                # the deepest floor at which the empty area round the window is wider than the window: the pocket it opens in
+                if any(_face_holds(g, w['face'].pointOnFace) and
+                       g.area > w['face'].area * (1 + 1e-6) + 1e-8 for g in empty.faces):
+                    w['under'][side] = d
+                    left.remove(w)
+    for w in out:
+        w['z'] = round(mm(bb.maxPoint.z) - w['under']['top'], 4)
+        w['depth'] = round(w['z'] - mm(bb.minPoint.z), 4)
+    return out
+
+
+def _loop_corner_radius(loop):
+    """The smallest inside corner (mm) of the walls round an opening, for an end mill inside it: the radius of an arc that curves round the opening, 0 where two walls meet at 120 degrees or less or a wall is neither straight nor round, and at a wider angle the radius of the largest end mill that leaves no more than CORNER_CUSP there (_sharp_inside_corner); None with none."""
+    pcs = _clockwise(_loop_pieces(loop))  # the opening on the right
+    rmin = None
+
+    def low(r):
+        return r if rmin is None else min(rmin, r)
+
+    def heading(pc, s):
+        d = min(1e-3, pc['len'] / 4)
+        p, q = _point_on(pc, max(0.0, s - d)), _point_on(pc, min(pc['len'], s + d))
+        n = math.hypot(q.x - p.x, q.y - p.y) or 1.0
+        return (q.x - p.x) / n, (q.y - p.y) / n
+    for i, pc in enumerate(pcs):
+        g = pc['edge'].geometry
+        if isinstance(g, (adsk.core.Arc3D, adsk.core.Circle3D)):
+            m = _point_on(pc, pc['len'] / 2)
+            tx, ty = heading(pc, pc['len'] / 2)
+            if (g.center.x - m.x) * ty - (g.center.y - m.y) * tx > 0:  # its centre on the right
+                rmin = low(mm(g.radius))
+        elif not isinstance(g, adsk.core.Line3D):
+            return 0.0
+        (ax, ay), (bx, by) = heading(pc, pc['len']), heading(pcs[(i + 1) % len(pcs)], 0.0)
+        if ax * by - ay * bx > -0.02:
+            continue  # the walls run on smoothly, or the corner points into the opening
+        a = math.acos(max(-1.0, min(1.0, -(ax * bx + ay * by))))  # the corner's angle
+        if a <= math.radians(120):
+            return 0.0
+        rmin = low(CORNER_CUSP / (1 / math.sin(a / 2) - 1))
+    return rmin
 
 
 def _side_holes(body):
@@ -958,7 +1115,8 @@ def _slopes(body):
             continue
         c = f.pointOnFace
         others.append({'at': [mm(c.x), mm(c.y), mm(c.z)], 'area_mm2': round(f.area * 100, 2),
-                       'slope_deg': round(slope, 1), 'width_mm': width})
+                       'slope_deg': round(slope, 1), 'width_mm': width,
+                       'face': f, 'side': side})
     return chamfers, others
 
 
@@ -971,7 +1129,7 @@ def _tap_candidate(dia):
 
 def _strip(feat):
     return {k: v for k, v in feat.items()
-            if k not in ('face', 'loop', 'body', 'opening', 'walls', 'group', 'joined')}
+            if k not in ('face', 'loop', 'body', 'opening', 'piece', 'group', 'joined')}
 
 
 def _feature_counts(a):
@@ -1017,14 +1175,16 @@ def _turned_axes(top):
             '+Y': 'xzy', '-Y': 'xzy'}[top]
 
 
-def _quarter_matrix(body):
+def _quarter_matrix(body, sign=1):
     """A quarter turn about the Z axis through the body's centre: the part's X
-    and Y swap, so that the side to grip lies across the vise's jaws."""
+    and Y swap, so that the side to grip lies across the vise's jaws. sign 1
+    turns it anticlockwise seen from above, -1 clockwise, which puts the part's
+    ends the other way round along the stock (build "quarter_turn")."""
     bb = body.boundingBox
     c = adsk.core.Point3D.create(*[(p + q) / 2 for p, q in
                                    zip(bb.minPoint.asArray(), bb.maxPoint.asArray())])
     m = adsk.core.Matrix3D.create()
-    m.setToRotation(math.pi / 2, adsk.core.Vector3D.create(0, 0, 1), c)
+    m.setToRotation(sign * math.pi / 2, adsk.core.Vector3D.create(0, 0, 1), c)
     return m
 
 
@@ -1084,12 +1244,30 @@ def _machined_body(args, design, make, quarter=False):
     args['top'] names that face. Without it, the face with more features is
     machined first: when the design's bottom face has more (see _feature_counts),
     the part is turned over. With quarter, it is also
-    given a quarter turn about Z (see _quarter_matrix). With make, the moved copy
-    is added to the design in PART_COMPONENT and the design's body hidden behind it
-    (the next build shows it again); otherwise the copy is a temporary body, for
-    analyze. The counts are those of the turned part's top and bottom faces.
+    given a quarter turn about Z, quarter (1 or -1) giving its
+    direction (see _quarter_matrix). With make, a body in the
+    root component of a parametric design is turned in place by a Move feature
+    named TURN_FEATURE, which the next build deletes (_delete_previous), turning
+    it back. Fusion's 2D chamfer fails with "an unexpected error" on every face
+    when the setup's model is any copy of the body, made by a base feature or by
+    Copy/Paste, so the setups must machine the design's own body. Any other body
+    has the moved copy added to the design in PART_COMPONENT and the design's
+    body hidden behind it (the next build shows it again), and is not deburred.
+    Without make, the copy is a temporary body, for analyze. The counts are
+    those of the turned part's top and bottom faces.
     """
     body = _find_body(args)
+    turn = design.attributes.itemByName(*TURN_ATTR)
+    if not make and turn is not None and \
+            any(f.name == TURN_FEATURE for f in design.rootComponent.features.moveFeatures):
+        # an earlier build turned the design's body in place: analyze the body as
+        # designed, a temporary copy turned back
+        back = adsk.core.Matrix3D.create()
+        back.setWithArray(json.loads(turn.value))
+        back.invert()
+        tb = adsk.fusion.TemporaryBRepManager.get()
+        body = tb.copy(body)
+        tb.transform(body, back)
     top = _top_arg(args)
     if top is None:
         a = analyze_body(body, design)
@@ -1106,13 +1284,29 @@ def _machined_body(args, design, make, quarter=False):
         return body, a, top, n
     m = _top_matrix(body, top)
     if quarter:
-        m.transformBy(_quarter_matrix(body))
+        m.transformBy(_quarter_matrix(body, quarter))
     tb = adsk.fusion.TemporaryBRepManager.get()
     temp = tb.copy(body)
     tb.transform(temp, m)
     threads = _thread_faces(design)
+    root = design.rootComponent
+    if make and body.assemblyContext is None and \
+            design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
+        col = adsk.core.ObjectCollection.create()
+        col.add(body)
+        mi = root.features.moveFeatures.createInput2(col)
+        mi.defineAsFreeMove(m)
+        mv = root.features.moveFeatures.add(mi)
+        mv.name = TURN_FEATURE
+        # the turn, for analyze to undo while the body stays turned
+        design.attributes.add(TURN_ATTR[0], TURN_ATTR[1], json.dumps(list(m.asArray())))
+        turned = mv.bodies.item(0)
+        # a move keeps every face's tempId, so the thread map still applies
+        ta = analyze_body(turned, design, {k: v for k, v in threads.items()
+                                           if any(f.tempId == k for f in turned.faces)})
+        return turned, ta, top, _feature_counts(ta)
     if make:
-        occ = design.rootComponent.occurrences.addNewComponent(adsk.core.Matrix3D.create())
+        occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
         comp = occ.component
         comp.name = PART_COMPONENT
         if design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
@@ -1162,9 +1356,8 @@ def analyze(args=None):
         'floors': [_strip(f) for f in a['floors']],
         'windows': [_strip(w) for w in a['windows']],
         'side_holes': a['side_holes'],
-        'partial_windows': a['partial_windows'],
         'chamfers': [{k: v for k, v in _strip(c).items() if k != 'edges'} for c in a['chamfers']],
-        'sloped_faces': a['sloped_faces'],
+        'sloped_faces': [_strip(s) for s in a['sloped_faces']],
         'tab_z': _tab_height(a, min(1.0, 0.4 * a['size'][2]), min(0.5, 0.2 * a['size'][2]),
                              tab_points=_tab_points(a, 0.5))[0],
         # with one side: the tab band on the part's bottom (see _strategy)
@@ -1237,7 +1430,18 @@ class Tools:
         # T1-T3 are always the same three tools, so that a program without one
         # of them never calls another tool by its number (conventions.md, "Tool slots")
         fixed = {(DRILL_3175, DRILL_3175): 1, (ENDMILL, 'rough'): 2, (ENDMILL, 'finish'): 3}
-        number = fixed.get((desc, key)) or 4 + sum(1 for n, _, _ in self.order if n > 3)
+        # without finishing passes (build's "finish": false) T3 is free, and
+        # the other tools start there
+        first = getattr(self, 'first_free', 4)
+        shared = getattr(self, 'numbers', {})  # _shared_slots
+        number = (fixed.get((desc, key)) or shared.get((desc, key)) or
+                  shared.get((desc, None if key == desc else key)) or
+                  first + sum(1 for n, _, _ in self.order if n >= first))
+        if desc in SHANK_6MM:
+            # the Carvera's tool changer takes the 1/8" shanks; a 6 mm shank goes
+            # in by hand, so these come after its six slots and every slot taken
+            # (_slot_order asks for them last)
+            number = max([7] + [n + 1 for n, _, _ in self.order])
         tool.parameters.itemByName('tool_number').expression = str(number)
         preset = None
         for name in PRESET_NAMES:
@@ -1479,13 +1683,16 @@ class Builder:
         # crashed with an access violation at a height's reference or at an open
         # chain of sketch curves
         later = {k[:-len('ref')] for k, v in params.items() if isinstance(v, list)}
+        # a 2D adaptive made from a pocket's parameters (_rough_with_6mm) has no
+        # stepover or compensation of its own: those are left out
+        put = _try_set if strategy == 'adaptive2d' else _set
         for k, v in params.items():
             if not any(k.startswith(h) for h in later):
-                _set(oi.parameters, k, v)
+                put(oi.parameters, k, v)
         op = setup.operations.add(oi)
         for k, v in params.items():
             if any(k.startswith(h) for h in later) and not isinstance(v, list):
-                _set(op.parameters, k, v)
+                put(op.parameters, k, v)
         for k, v in params.items():
             if isinstance(v, list):
                 op.parameters.itemByName(k).value.value = v
@@ -1706,10 +1913,30 @@ def _footprint(select, params):
                 for f in ents:
                     area.fill([_loop_ring(lp) for lp in f.loops if lp.isOuter])
                 continue
+            if s.kind == 'FaceContour' and name == 'machiningBoundarySel':
+                # a 3D operation's boundary (_sel_boundary): inside the faces'
+                # outer loops, and out past them as far as a 6 mm tool reaches
+                for f in ents:
+                    rings = [_loop_ring(lp) for lp in f.loops if lp.isOuter]
+                    area.fill(rings)
+                    for r in rings:
+                        area.band(r, 0.6)
+                continue
             if s.kind == 'FaceContour':
                 for f in ents:
                     for lp in f.loops:
                         area.band(_loop_ring(lp), 2 * TOOL_R)
+                continue
+            if s.kind == 'Sketch':
+                # whole sketches (_sel_regions): inside their loops, or along them
+                rings = _chain_rings([c for sk in ents for c in sk.sketchCurves])
+                if rings is None:
+                    return None
+                if name == 'pockets':
+                    area.fill(rings)
+                else:
+                    for r in rings:
+                        area.band(r, 2 * TOOL_R)
                 continue
             if s.kind == 'Chain' and name == 'pockets' and not s.isOpen:
                 rings = _chain_rings(ents)
@@ -1741,12 +1968,29 @@ def _run_order(ops):
     for j in range(n):
         for i in range(j):
             a_, b_ = ops[i], ops[j]
-            if a_.area is None or b_.area is None or a_.area.meets(b_.area):
+            # an op moved early (_rough_with_6mm's hand-changed block) also
+            # keeps every op after it waiting, so that it stays early rather
+            # than giving way to a run that saves a change in the tool changer
+            if a_.area is None or b_.area is None or a_.area.meets(b_.area) or                     getattr(a_, 'early', False):
                 before[j] |= 1 << i
     order = _fewest_changes(before, [o.tool_key for o in ops])
     if order is not None:
         return [ops[j] for j in order]
     return _lookahead_order(ops)
+
+
+def _manual(tool_key):
+    """Whether a change to or from this tool is made by hand (SHANK_6MM)."""
+    return tool_key is not None and tool_key[0] in SHANK_6MM
+
+
+def _change_cost(cur, t):
+    """What changing from tool `cur` to `t` costs the run order: 0 for none, 1
+    for the tool changer, MANUAL_CHANGE when either goes in by hand, so that
+    the tools put in by hand run in as few blocks as the operations allow."""
+    if t == cur:
+        return 0
+    return MANUAL_CHANGE if _manual(t) or _manual(cur) else 1
 
 
 def _fewest_changes(before, tool, budget=200000):
@@ -1782,7 +2026,7 @@ def _fewest_changes(before, tool, budget=200000):
         for t in dict.fromkeys(tool[j] for j in ready(done)):
             nd, seq = run_tool(done, t)
             c, rest = best(nd, t)
-            cand = (c + (t != cur), tuple(seq) + rest)
+            cand = (c + _change_cost(cur, t), tuple(seq) + rest)
             if out is None or cand < out:
                 out = cand
         memo[key] = out
@@ -1802,7 +2046,7 @@ def _lookahead_order(ops):
     for j in range(n):
         for i in range(j):
             a_, b_ = ops[i], ops[j]
-            if a_.area is None or b_.area is None or a_.area.meets(b_.area):
+            if a_.area is None or b_.area is None or a_.area.meets(b_.area) or                     getattr(a_, 'early', False):  # as in _run_order
                 after[i].append(j)
                 waits[j] += 1
     tool = [o.tool_key for o in ops]
@@ -1820,6 +2064,11 @@ def _lookahead_order(ops):
         same = [j for j in ready if tool[j] == cur]
         if same:
             return same[0]
+        if _manual(cur) and first is None:
+            # another tool put in by hand while the operator is at the machine
+            same = [j for j in ready if _manual(tool[j])]
+            if same:
+                return same[0]
         if first is not None:
             return next(j for j in ready if tool[j] == first)
         # a tool all of whose ops left can run now, so that it is done with
@@ -1835,7 +2084,7 @@ def _lookahead_order(ops):
         while state[0]:
             j = pick(state[0], cur, first, state[1])
             first = None
-            k += tool[j] != cur
+            k += _change_cost(cur, tool[j])
             cur = tool[j]
             run(state, j)
         return k
@@ -1919,8 +2168,8 @@ def _sel_chains(loops, param='contours', bottom=False):
     return f
 
 
-def _sel_open_lines(lines):
-    """Open chains, one per sketch line, cut from its start to its end."""
+def _sel_open_lines(lines, reverted=False):
+    """Open chains, one per sketch line, cut from its start to its end, or with `reverted` the other way, which puts the tool on the line's other side."""
     def f(params):
         v = params.itemByName('contours').value
         sels = v.getCurveSelections()
@@ -1928,7 +2177,7 @@ def _sel_open_lines(lines):
             s = sels.createNewChainSelection()
             s.inputGeometry = [ln]
             s.isOpen = True
-            s.isReverted = False
+            s.isReverted = reverted
         v.applyCurveSelections(sels)
     return f
 
@@ -3140,12 +3389,24 @@ def _too_near(paths, walls, clear):
     return False
 
 
-def _same_path(p, q):
-    """True when two sketched paths run over the same points, either way round."""
-    pt = lambda sp: (round(sp.geometry.x, 4), round(sp.geometry.y, 4))
-    ends = lambda pth: sorted(tuple(sorted((pt(c.startSketchPoint), pt(c.endSketchPoint))))
-                              for c in pth)
-    return ends(p) == ends(q)
+def _same_path(p, q, tol=1e-4):
+    """True when two sketched paths run over the same points, either way round,
+    within `tol` cm. Rounding the points instead would split a pair that lands
+    on a rounding boundary, such as the two passes 1.5875 mm off the walls of a
+    3.175 mm slot."""
+    if len(p) != len(q):
+        return False
+    xy = lambda sp: (sp.geometry.x, sp.geometry.y)
+    near = lambda a, b: abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol
+    left = [(xy(c.startSketchPoint), xy(c.endSketchPoint)) for c in q]
+    for c in p:
+        s, e = xy(c.startSketchPoint), xy(c.endSketchPoint)
+        k = next((i for i, (a, b) in enumerate(left) if (near(s, a) and near(e, b))
+                  or (near(s, b) and near(e, a))), None)
+        if k is None:
+            return False
+        left.pop(k)
+    return True
 
 
 def _simplify(pts, tol):
@@ -3550,17 +3811,43 @@ def _sel_faces(param, faces):
     return f
 
 
-def _sel_pocket_regions(faces, regions, top):
+def _sel_boundary(faces):
+    """A 3D operation's machining boundary: the outer loops of `faces`. Not a
+    silhouette selection of the faces: Fusion took that for the silhouette of
+    the whole part, and the ball ran over all of the portaPLUTO midplate."""
+    def f(params):
+        v = params.itemByName('machiningBoundarySel').value
+        sels = v.getCurveSelections()
+        s = sels.createNewFaceContourSelection()
+        s.inputGeometry = list(faces)
+        s.loopType = adsk.cam.LoopTypes.OnlyOutsideLoops
+        v.applyCurveSelections(sels)
+    return f
+
+
+def _sel_pocket_regions(faces, regions, top, bounded=()):
     # Floors and closed chains go in one applyCurveSelections: a second apply on
     # the same parameter drops the pocket selections made by the first.
     # The API takes a chain's side from its first curve's direction seen along the
     # setup's tool axis: a clockwise chain pockets everything outside it, so
     # clockwise chains are reverted. A chain clockwise from +Z runs
     # counter-clockwise seen by the bottom setup.
+    # A floor whose tempId is in `bounded`, one open to the side that no pass
+    # cuts (see _make_layout), is pocketed inside its outer loop instead: a
+    # pocket selection of such a floor takes some of its edges for open ones, and
+    # on the portaPLUTO midplate it ran 0.5 mm onto the shelf beside one.
     def f(params):
         v = params.itemByName('pockets').value
         sels = v.getCurveSelections()
         for face in faces:
+            if face.tempId in bounded:
+                # with its islands, if it has any (an open floor the 6 mm end mill pockets, _make_layout)
+                s = sels.createNewFaceContourSelection()
+                s.inputGeometry = [face]
+                s.loopType = (adsk.cam.LoopTypes.AllLoops if face.loops.count > 1
+                              else adsk.cam.LoopTypes.OnlyOutsideLoops)
+                s.sideType = adsk.cam.SideTypes.AlwaysInsideSideType
+                continue
             s = sels.createNewPocketSelection()
             s.inputGeometry = [face]
         for r in regions:
@@ -3570,6 +3857,41 @@ def _sel_pocket_regions(faces, regions, top):
             s.isReverted = r['clockwise'] if top else not r['clockwise']
         v.applyCurveSelections(sels)
     return f
+
+
+def _sel_outer_loop(face):
+    """A pocket inside a floor's outer loop, over its islands."""
+    def f(params):
+        v = params.itemByName('pockets').value
+        sels = v.getCurveSelections()
+        c = sels.createNewFaceContourSelection()
+        c.inputGeometry = [face]
+        c.loopType = adsk.cam.LoopTypes.OnlyOutsideLoops
+        c.sideType = adsk.cam.SideTypes.AlwaysInsideSideType
+        v.applyCurveSelections(sels)
+    return f
+
+
+def _boss_base(face, floor_ids):
+    """The pocket floor a boss stands on, for a floor that is a boss's top:
+    one loop, every edge falling away to a wall whose foot is an inner loop of
+    a pocket floor (`floor_ids`, tempIds); else None."""
+    if face.loops.count != 1 or _rising_edges(face):
+        return None
+    for e in face.edges:
+        w = _other_face(e, face)
+        if w is None:
+            continue
+        for we in w.edges:
+            if we.tempId == e.tempId:
+                continue
+            g = _other_face(we, w)
+            if g is None or g.tempId not in floor_ids or g.tempId == face.tempId:
+                continue
+            for lp in g.loops:
+                if not lp.isOuter and any(le.tempId == we.tempId for le in lp.edges):
+                    return g
+    return None
 
 
 def _sel_stock_contours(regions, inner, faces, top):
@@ -3845,6 +4167,14 @@ FX_JAW_TOP = 29.53
 FX_PLATE_CORNER = (0.0, 0.0, -17.78)
 FX_MAX_OPENING = 210.0  # how far the lab's vise opens; build warns past it
 GRIP = 4.3
+# How close a tool may come to the vise (mm), radially and axially. On the
+# portaPLUTO midplate, Fusion's default of 5 mm left copper by the bottom vise's
+# insert bars, which grip the part's X faces. The tools stayed 5 mm below the
+# bars, 1 mm short of a pocket floor that runs out to the part's side (16.9 mm3
+# of copper), and the ball end mill kept off the slope by a bar's end (a patch
+# up to 0.4 mm thick). At 1 mm both were cut, and the simulation found no
+# collision with the vise.
+FIXTURE_CLEARANCE = 1.0
 
 
 def _step_bodies(path):
@@ -3940,8 +4270,17 @@ def _stock_box(body, stock):
     """The top setup's stock box in model coordinates, in cm: ((x0, y0, z0), (x1, y1, z1))."""
     bb = body.boundingBox
     lo, hi = bb.minPoint, bb.maxPoint
-    cx = (lo.x + hi.x) / 2
     sx, sy, sz = stock['x'] / 10, stock['y'] / 10, stock['z'] / 10
+    # centred along X, set off an end (stock "end", see _stock_end), or placed
+    # by x_mode and x_offset
+    cx = (lo.x + hi.x) / 2
+    if stock.get('x_end'):
+        cx = (hi.x + stock['x_offset'] / 10 - sx / 2 if stock['x_end'] > 0
+              else lo.x - stock['x_offset'] / 10 + sx / 2)
+    elif stock.get('x_mode') == 'left':
+        cx = lo.x - stock.get('x_offset', 10) / 10 + sx / 2
+    elif stock.get('x_mode') == 'right':
+        cx = hi.x + stock.get('x_offset', 10) / 10 - sx / 2
     if stock.get('y_mode', 'back') == 'back':
         y1 = hi.y + stock.get('y_offset', 10) / 10
         y0 = y1 - sy
@@ -3955,19 +4294,52 @@ def _stock_box(body, stock):
     return (cx - sx / 2, y0, z0), (cx + sx / 2, y1, z0 + sz)
 
 
-def _vise_matrices(box, held_bottom, held_top, flipped):
+def _vise_matrices_x(box, held_bottom, held_top):
+    """Placements (fixed side, adjustable side) of the fixture for the bottom
+    setup of snip-off tabs: the part cut free, held by its X faces (the
+    jaws close along the model's X), turned 180 degrees about X through its
+    centre, as the operator turns it. Otherwise as _vise_matrices."""
+    (x0, y0, _), (x1, y1, _) = box
+    cy = (y0 + y1) / 2
+    grip = min(GRIP, (held_top - held_bottom) * 10 - 1.0) / 10
+    # fixture X (towards the fixed jaw) -> +X, fixture Y -> +Y, Z -> Z
+    origin = adsk.core.Point3D.create(x1 - FX_FIXED_FACE / 10, cy - FX_JAW_CENTRE / 10,
+                                      held_bottom - (FX_JAW_TOP / 10 - grip))
+    m = adsk.core.Matrix3D.create()
+    m.setWithCoordinateSystem(origin, adsk.core.Vector3D.create(1, 0, 0),
+                              adsk.core.Vector3D.create(0, 1, 0),
+                              adsk.core.Vector3D.create(0, 0, 1))
+    opening = (x1 - x0) * 10
+    shift = adsk.core.Matrix3D.create()
+    shift.translation = adsk.core.Vector3D.create(
+        (FX_FIXED_FACE - opening - FX_ADJ_FACE) / 10, 0, 0)
+    adj = shift.copy()
+    adj.transformBy(m)
+    flip = adsk.core.Matrix3D.create()
+    flip.setToRotation(math.pi, adsk.core.Vector3D.create(1, 0, 0),
+                       adsk.core.Point3D.create(0, cy, 0))
+    m.transformBy(flip)
+    adj.transformBy(flip)
+    return m, adj
+
+
+def _vise_matrices(box, held_bottom, held_top, flipped, jaw_x):
     """Placements (fixed side, adjustable side) of the fixture for one setup.
 
     held_bottom..held_top is the stock's Z extent in the setup's own upright
     frame. For the bottom setup that frame is the model turned 180 degrees about
     Y through the stock's centre, as the setup's WCS turns it: the stock turns
-    about the jaws' axis, so its back edge stays on the fixed jaw.
+    about the jaws' axis, so its back edge stays on the fixed jaw. jaw_x is the
+    jaws' centre along the stock in the top setup's frame, in cm (plan
+    "stock_cx").
     """
     (x0, y0, _), (x1, y1, _) = box
     cx = (x0 + x1) / 2
+    if flipped:  # the flip below mirrors X about the stock's centre, so the jaws
+        jaw_x = 2 * cx - jaw_x  # grip the same stretch of the part in both setups
     grip = min(GRIP, (held_top - held_bottom) * 10 - 1.0) / 10
     # fixture X (towards the fixed jaw) -> +Y, fixture Y -> -X, Z -> Z
-    origin = adsk.core.Point3D.create((x0 + x1) / 2 + FX_JAW_CENTRE / 10,
+    origin = adsk.core.Point3D.create(jaw_x + FX_JAW_CENTRE / 10,
                                       y1 - FX_FIXED_FACE / 10,
                                       held_bottom - (FX_JAW_TOP / 10 - grip))
     m = adsk.core.Matrix3D.create()
@@ -4042,6 +4414,8 @@ def _planned_cuts(a, plan, box):
     band_top, band_bot = (tab['z'] + tab['band'] / 2) / 10, (tab['z'] - tab['band'] / 2) / 10
     ztop, zbot = a['ztop'] / 10, a['zbot'] / 10
     D = ENDMILL_D / 10
+    # how far past the outline a pocket open to the side is cut: one end mill, or the 6 mm end mill's regions' reach (_free_reach)
+    past = SLOT_REACH_6MM / 10 if plan.get('rough') == '6' else D
     deburr = (float(CHAMFER_OP['chamferWidth'][:-2]) + CHAMFER_TIP_MAX) / 10
 
     def ring(m):  # the part's footprint grown by m cm
@@ -4058,7 +4432,7 @@ def _planned_cuts(a, plan, box):
             cuts[side].append(('the facing', ring(FACE_MARGIN / 10), face))
         if plan['chamfer']:
             cuts[side].append(('the deburr', ring(TOOL_R), face - deburr if top else face + deburr))
-        if plan['outline']:
+        if plan['outline'] and (top or not plan.get('snip')):
             cuts[side].append(('the outline cut', ring(D), band_top if top else band_bot))
         # the passes of a pocket open to the side run out to one tool radius
         # past the outline, and its deburr goes below its floor
@@ -4069,14 +4443,17 @@ def _planned_cuts(a, plan, box):
                 if plan['chamfer']:
                     fz = fz - deburr if top else fz + deburr
                 cuts[side].append(('the pocket open to the side at z=%g mm' % f['z'],
-                                   (ob.minPoint.x - D, ob.minPoint.y - D,
-                                    ob.maxPoint.x + D, ob.maxPoint.y + D), fz))
+                                   (ob.minPoint.x - past, ob.minPoint.y - past,
+                                    ob.maxPoint.x + past, ob.maxPoint.y + past), fz))
     for e in (lay['ends'] if plan.get('ends') else []):
         x0, y0, x1, y1 = e['box']
         De = _end_tool(plan)[1] / 10
         cuts['top'].append(("the cut at the part's end", (x0 - De, y0 - De / 2, x1 + De, y1 + De / 2),
                             box[0][2] - END_BREAK / 10))
-    if plan['outline']:
+    if plan.get('snip'):
+        cuts['top'].append(('the outline cut through the stock',
+                            ring(END_ENDMILLS[1][1] / 10), box[0][2]))
+    elif plan['outline']:
         chain_bot = band_bot - tab['overlap'] / 10
         cuts['top'].append(('the outline between the tabs', ring(D), chain_bot))
         p = lay['entry'].geometry
@@ -4136,6 +4513,8 @@ def _vise_conflicts(cuts, vises, box):
 # the fixed box's sides follow the setup's axes, whose X is the model's Y.
 WCS_CORNER = {True: 'top 2', False: 'top 2'}
 STOCK_X_MODE = {'back': 'right', 'front': 'left', 'center': 'center'}
+# and its Y the model's -X
+STOCK_Y_MODE = {'left': 'back', 'right': 'front', 'center': 'center'}
 
 
 def _machine_point(cam):
@@ -4155,13 +4534,13 @@ def _machine_point(cam):
     return found[-1] if found else None
 
 
-def _axis_line(design):
-    """A sketch line along the model's +Y: the setups' X axis (see _setup)."""
+def _axis_line(design, d=(0, 1, 0)):
+    """A sketch line along the model's +Y (or `d`): a setup's X axis (see _setup)."""
     root = design.rootComponent
     sk = root.sketches.add(root.xYConstructionPlane)
     sk.name = LAYOUT_SKETCH + ' axes'
     ln = sk.sketchCurves.sketchLines.addByTwoPoints(adsk.core.Point3D.create(0, 0, 0),
-                                                    adsk.core.Point3D.create(0, 1, 0))
+                                                    adsk.core.Point3D.create(*d))
     sk.isVisible = False
     return ln
 
@@ -4179,6 +4558,9 @@ def _setup(cam, name, body, machine, stock, top, x_axis, vise=None, warnings=Non
         si.fixtureEnabled = True
         si.fixtures = [vise[0]]
     setup = cam.setups.add(si)
+    if vise is not None:
+        for n in ('radialFixtureClearanceSetup', 'axialFixtureClearanceSetup'):
+            _try_set(setup.parameters, n, '%gmm' % FIXTURE_CLEARANCE)
     try:  # the machine stays in the simulation, out of the way elsewhere
         setup.visibilityManager.machineVisible = False
         setup.visibilityManager.machineBaseVisible = False
@@ -4208,11 +4590,25 @@ def _setup(cam, name, body, machine, stock, top, x_axis, vise=None, warnings=Non
         _set(p, 'job_stockFixedZ', '%gmm' % stock['z'])
         _set(p, 'job_stockFixedXMode', "'%s'" % STOCK_X_MODE[stock.get('y_mode', 'back')])
         _set(p, 'job_stockFixedXOffset', '%gmm' % stock.get('y_offset', 10))
-        _set(p, 'job_stockFixedYMode', "'center'")
+        end = stock.get('x_end')
+        if end:
+            # set off the model's +X or -X end (stock "end"); the setup's Y is
+            # the model's -X, so the +X end is the box's front
+            _set(p, 'job_stockFixedYMode', "'%s'" % ('front' if end > 0 else 'back'))
+            _set(p, 'job_stockFixedYOffset', '%gmm' % stock['x_offset'])
+        else:
+            _set(p, 'job_stockFixedYMode', "'%s'" % STOCK_Y_MODE[stock.get('x_mode', 'center')])
+            if stock.get('x_mode', 'center') != 'center':
+                _set(p, 'job_stockFixedYOffset', '%gmm' % stock.get('x_offset', 10))
         _set(p, 'job_stockFixedZMode', "'bottom'")
         _set(p, 'job_stockFixedZOffset', '%gmm' % stock['bottom'])
         _set(p, 'wcs_origin_mode', "'stockPoint'")
-        _set(p, 'wcs_origin_boxPoint', "'%s'" % WCS_CORNER[True])
+        # with stock "end", the origin on the end the stock is set off, so that
+        # the error in its length falls at the other end: `top 2` is at the
+        # model's +X, `top 4` at its -X; else stock "origin"
+        _set(p, 'wcs_origin_boxPoint', "'%s'" % (
+            'top 4' if end and end < 0 else WCS_CORNER[True] if end
+            else stock.get('origin', WCS_CORNER[True])))
     else:
         _set(p, 'job_stockMode', "'previoussetup'")
         # turned about the setup's X axis (the model's Y), as the operator
@@ -4233,6 +4629,8 @@ VISE_PREFIX = LAYOUT_SKETCH + ' vise '
 TABS_COMPONENT = LAYOUT_SKETCH + ' tabs'
 FACES_COMPONENT = LAYOUT_SKETCH + ' faces'
 PART_COMPONENT = LAYOUT_SKETCH + ' part'  # the part's turned copy: turned over, a quarter turned, or both
+TURN_FEATURE = LAYOUT_SKETCH + ' turn'  # the Move feature that turns the design's own body instead
+TURN_ATTR = ('carvera-cam', 'turn')  # on the design: that feature's matrix, as JSON
 HIDDEN_ATTR = ('carvera-cam', 'hidden')  # on the design's body while the turned copy stands in
 TOOL_R = ENDMILL_D / 2 / 10  # cm
 ENTRY_R = TOOL_R + 5 * POCKET_TOL / 10  # cm, the room a pocket's entry hole needs
@@ -4280,14 +4678,93 @@ def _clockwise(pieces):
     return pieces
 
 
-def _place_tabs(pieces, width, n=4):
-    """Arc-length centres of n tabs, at the middle of the longest lines and arcs."""
+def _slope_boxes(a):
+    """The XY boxes (cm) of the part's sloped faces, which no tab may come near."""
+    out = []
+    for f in a.get('sloped_faces') or []:
+        bb = f['face'].boundingBox
+        out.append((bb.minPoint.x, bb.minPoint.y, bb.maxPoint.x, bb.maxPoint.y))
+    return out
+
+
+def _place_tabs(pieces, width, n=4, avoid=()):
+    """Arc-length centres of n tabs, at the middle of the longest lines and arcs,
+    away from the XY boxes in `avoid` (cm) where there are enough edges: on the
+    portaPLUTO midplate a tab on the corner a sloped face runs out at was cut
+    2.5 mm into by the slope's passes (TB1)."""
     ok_types = (adsk.core.Line3D, adsk.core.Arc3D, adsk.core.Circle3D)
     cand = [i for i, pc in enumerate(pieces)
             if isinstance(pc['edge'].geometry, ok_types) and pc['len'] >= width + 0.1]
+    pad = ENDMILL_D / 10 + width / 2
+
+    def near(pc):
+        bb = pc['edge'].boundingBox
+        return any(bb.minPoint.x - pad < x1 and bb.maxPoint.x + pad > x0 and
+                   bb.minPoint.y - pad < y1 and bb.maxPoint.y + pad > y0
+                   for x0, y0, x1, y1 in avoid)
+    clear = [i for i in cand if not near(pieces[i])]
+    if len(clear) >= n:
+        cand = clear
+
+    def spans(i):
+        """The stretches (arc length, cm) of piece i where a tab's centre is
+        clear of the boxes in `avoid` and a half tab from the piece's ends."""
+        pc = pieces[i]
+        if not avoid or not near(pc):
+            return [(width / 2, pc['len'] - width / 2)] if pc['len'] > width else []
+        step = 0.02
+        m = int(pc['len'] / step)
+        free = []
+        for k in range(m + 1):
+            q = _point_on(pc, pc['len'] * k / m)
+            free.append(not any(x0 - pad < q.x < x1 + pad and y0 - pad < q.y < y1 + pad
+                                for x0, y0, x1, y1 in avoid))
+        out, a = [], None
+        for k, f in enumerate(free + [False]):
+            t = pc['len'] * min(k, m) / m
+            if f and a is None:
+                a = t
+            elif not f and a is not None:
+                lo, hi = max(a, width / 2), min(t, pc['len'] - width / 2)
+                if hi > lo:
+                    out.append((lo, hi))
+                a = None
+        return out
+    # a piece that runs past a sloped face takes tabs only on its stretches
+    # clear of it: on the portaPLUTO midplate, with eight tabs, one went on the
+    # long edge the slope runs out at, beside the slope, and the slope's
+    # passes cut 3 mm into it (TB1)
+    span = {i: spans(i) for i in cand}
+    cand = [i for i in cand if span[i]]
+    # the edges on the outline's bounding box, where both setups' outline cuts
+    # run: on the portaPLUTO midplate eight tabs went onto the walls of a
+    # notch cut into the part, which the bottom setup's outline cut does not
+    # reach, and the tab cut rapided down into uncut stock there. Several tabs
+    # share a long edge (below) where there are fewer such edges than tabs
+    lo_x = min(pc['edge'].boundingBox.minPoint.x for pc in pieces)
+    hi_x = max(pc['edge'].boundingBox.maxPoint.x for pc in pieces)
+    lo_y = min(pc['edge'].boundingBox.minPoint.y for pc in pieces)
+    hi_y = max(pc['edge'].boundingBox.maxPoint.y for pc in pieces)
+
+    def outer(pc):
+        bb = pc['edge'].boundingBox
+        return isinstance(pc['edge'].geometry, adsk.core.Line3D) and (
+            abs(bb.minPoint.x - lo_x) < 0.005 and abs(bb.maxPoint.x - lo_x) < 0.005 or
+            abs(bb.minPoint.x - hi_x) < 0.005 and abs(bb.maxPoint.x - hi_x) < 0.005 or
+            abs(bb.minPoint.y - lo_y) < 0.005 and abs(bb.maxPoint.y - lo_y) < 0.005 or
+            abs(bb.minPoint.y - hi_y) < 0.005 and abs(bb.maxPoint.y - hi_y) < 0.005)
+    edge = [i for i in cand if outer(pieces[i])]
+    if edge and sum(pieces[i]['len'] // (width + 0.2) for i in edge) >= n:
+        cand = edge
     tabs = {i: [] for i in range(len(pieces))}
     if not cand:
         return None
+    # edges three tabs long or more, where there are enough of them: on the
+    # portaPLUTO midplate eight tabs put two on a notch's 6 mm edges, between
+    # arcs, and broke the chains of the outline cut between them there
+    long_ = [i for i in cand if pieces[i]['len'] >= 3 * width]
+    if len(long_) >= n:
+        cand = long_
     if len(cand) >= n:
         # the n pieces spread most evenly round the loop, the longest of those:
         # the n longest alone can all lie on one side, as on an octagon whose
@@ -4306,13 +4783,29 @@ def _place_tabs(pieces, width, n=4):
             return round(gap / (total / n), 1), sum(pieces[i]['len'] for i in sel)
         pool = sorted(cand, key=lambda i: -pieces[i]['len'])[:20]
         for i in max(itertools.combinations(pool, n), key=score):
-            tabs[i].append(pieces[i]['len'] / 2)
+            mid_i = pieces[i]['len'] / 2
+            lo, hi = min(span[i], key=lambda sp: 0 if sp[0] <= mid_i <= sp[1] else
+                         min(abs(sp[0] - mid_i), abs(sp[1] - mid_i)))
+            tabs[i].append(min(max(mid_i, lo), hi))
         return tabs
-    total = sum(pieces[i]['len'] for i in cand)
+    usable = {i: sum(hi - lo for lo, hi in span[i]) + width for i in cand}
+    total = sum(usable.values())
     for i in cand:
-        k = max(1, round(n * pieces[i]['len'] / total))
-        k = max(1, min(k, int(pieces[i]['len'] // (width + 0.2))))
-        tabs[i] += [pieces[i]['len'] * (j + 0.5) / k for j in range(k)]
+        k = max(1, round(n * usable[i] / total))
+        k = max(1, min(k, int(usable[i] // (width + 0.2))))
+        # k tabs spread evenly over the clear stretches, end to end
+        run = sum(hi - lo for lo, hi in span[i])
+        for j in range(k):
+            t = run * (j + 0.5) / k if k > 1 or len(span[i]) > 1 else None
+            if t is None:
+                lo, hi = span[i][0]
+                tabs[i].append(min(max(pieces[i]['len'] / 2, lo), hi))
+                continue
+            for lo, hi in span[i]:
+                if t <= hi - lo:
+                    tabs[i].append(lo + t)
+                    break
+                t -= hi - lo
     return tabs
 
 
@@ -4535,22 +5028,6 @@ def _edge_points(e, reverse=False):
     return pts[::-1] if reverse else pts
 
 
-def _entry_point(inside, edges, z, bbox):
-    """The point inside farthest from the edges, its clearance (cm), and the
-    nearest point on the edges. The search uses sampled edge points; the
-    clearance is measured on the edges."""
-    c, x, y = _most_open_point(inside, [q for e in edges for q in _edge_points(e)], bbox)
-    q = None
-    if c > 0:
-        mm_ = adsk.core.Application.get().measureManager
-        pt = adsk.core.Point3D.create(x, y, z)
-        r = min((mm_.measureMinimumDistance(pt, e) for e in edges), key=lambda r: r.value)
-        # the wall end of the measured distance, whichever of the two positions it is
-        w = max((r.positionOne, r.positionTwo), key=lambda g: g.distanceTo(pt))
-        c, q = r.value, (w.x, w.y)
-    return c, x, y, q
-
-
 def _on_contour(c, x, y, q):
     """A contour plunges on its own path, one tool radius from the wall, at the
     point nearest its entry position: move the entry from (x, y) toward the
@@ -4655,12 +5132,8 @@ def _column_clear(body, x, y, z, up, r):
 
 
 def _pocket_entry(face):
-    """The pocket's entry: its centre (the centre of the floor's outer loop, or
-    else its centroid) where the end mill fits there clear of the walls rising
-    from the floor, a deeper pocket, hole or window in the floor counting as
-    open; else the point on the floor farthest from its edges (see _entry_point).
-    Either must leave the end mill room all the way up (see _column_clear);
-    where it does not, the room returned is 0."""
+    """The pocket's entry: its centre (the centre of the floor's outer loop, or else its centroid) where the end mill fits there clear of the walls rising from the floor, a deeper pocket, hole or window in the floor counting as open; else the point on the floor farthest from its edges (_exact_entry).
+    Either must leave the end mill room all the way up (see _column_clear); where it does not, the room returned is 0."""
     c, x, y, q = _pocket_entry_point(face)
     if c >= TOOL_R and not _column_clear(face.body, x, y, face.pointOnFace.z,
                                          _normal(face).z > 0, TOOL_R - 0.0005):
@@ -4706,38 +5179,70 @@ def _pocket_entry_point(face):
         ok, uv = fev.getParameterAtPoint(adsk.core.Point3D.create(x, y, z))
         return ok and fev.isParameterOnFace(uv)
 
-    return _entry_point(inside, [e for lp in face.loops for e in lp.edges], z,
-                        (bb.minPoint.x, bb.minPoint.y, bb.maxPoint.x, bb.maxPoint.y))
+    edges = [e for lp in face.loops for e in lp.edges]
+    bbox = (bb.minPoint.x, bb.minPoint.y, bb.maxPoint.x, bb.maxPoint.y)
+    best = _exact_entry(inside, edges, z, bbox)
+    if best[0] < ROOM_6MM and rising and len(rising) < len(edges):
+        # a floor with holes or deeper pockets in it, near those edges
+        # everywhere: its entry goes where the walls rising from it are
+        # farthest, at least the entry hole's room from every edge
+        open_ = _exact_entry(inside, edges, z, bbox, rising)
+        if open_[0] > best[0]:
+            return open_
+    return best
+
+
+def _exact_entry(inside, edges, z, bbox, rising=None, n=40):
+    """The point on the floor (inside) farthest from its edges, or, given `rising`, from those with at least ENTRY_R to every edge, as (that distance, x, y, the nearest point on those edges), all in cm; a distance of 0 where no point qualifies.
+    It measures every distance on the edges over a grid of points and then round the best one: a search over sampled edge points, found 1.76 mm of room on a floor of the portaPLUTO midplate that has 6.85 mm."""
+    mm_ = adsk.core.Application.get().measureManager
+    far = rising or edges
+
+    def room(x, y):
+        if not inside(x, y):
+            return -1.0, None
+        pt = adsk.core.Point3D.create(x, y, z)
+        if rising and min(mm_.measureMinimumDistance(pt, e).value for e in edges) < ENTRY_R:
+            return -1.0, None
+        r = min((mm_.measureMinimumDistance(pt, e) for e in far), key=lambda r: r.value)
+        return r.value, r
+
+    x0, y0, x1, y1 = bbox
+    w, h = x1 - x0, y1 - y0
+    best = (-1.0, x0, y0, None)
+    for i in range(n + 1):
+        for j in range(n + 1):
+            x, y = x0 + w * i / n, y0 + h * j / n
+            c, r = room(x, y)
+            if c > best[0]:
+                best = (c, x, y, r)
+    for i in range(-4, 5):
+        for j in range(-4, 5):
+            x, y = best[1] + w / n * i / 4, best[2] + h / n * j / 4
+            c, r = room(x, y)
+            if c > best[0]:
+                best = (c, x, y, r)
+    c, x, y, r = best
+    if r is None:
+        return 0.0, x, y, None
+    pt = adsk.core.Point3D.create(x, y, z)
+    wpt = max((r.positionOne, r.positionTwo), key=lambda g: g.distanceTo(pt))
+    return c, x, y, (wpt.x, wpt.y)
 
 
 def _window_entry(loop):
-    """The window's centre (of its bounding box, else its centroid) where the end
-    mill fits there, else the point inside the loop farthest from it (see
-    _entry_point)."""
+    """The window's centre (of its box, else its centroid) where the end mill fits there, else the point inside the loop farthest from it: (its room, x, y, the nearest point of the loop), in cm."""
+    ring = _dense_ring(loop)
+    edges = _Edges((ring, []))
     bb = loop.boundingBox
-    poly = [q for ce in loop.coEdges for q in _edge_points(ce.edge, ce.isOpposedToEdge)]
-
-    def inside(x, y):  # ray casting
-        hit = False
-        for (u0, v0), (u1, v1) in zip(poly, poly[1:] + poly[:1]):
-            if (v0 > y) != (v1 > y) and x < u0 + (y - v0) * (u1 - u0) / (v1 - v0):
-                hit = not hit
-        return hit
-
-    mm_ = adsk.core.Application.get().measureManager
-    edges = [ce.edge for ce in loop.coEdges]
+    far = max(bb.maxPoint.x - bb.minPoint.x, bb.maxPoint.y - bb.minPoint.y)
     for ctr in ((bb.minPoint.x + bb.maxPoint.x) / 2, (bb.minPoint.y + bb.maxPoint.y) / 2), \
-            _centroid(poly):
-        if ctr is None or not inside(*ctr):
-            continue
-        pt = adsk.core.Point3D.create(ctr[0], ctr[1], bb.maxPoint.z)
-        r = min((mm_.measureMinimumDistance(pt, e) for e in edges), key=lambda r: r.value)
-        if r.value >= ENTRY_R:
-            w = max((r.positionOne, r.positionTwo), key=lambda g: g.distanceTo(pt))
-            return r.value, ctr[0], ctr[1], (w.x, w.y)
-
-    return _entry_point(inside, [ce.edge for ce in loop.coEdges], bb.maxPoint.z,
-                        (bb.minPoint.x, bb.minPoint.y, bb.maxPoint.x, bb.maxPoint.y))
+            _centroid(ring):
+        if ctr is not None and _inside(ring, *ctr) and edges.near(ctr[0], ctr[1], far) >= ENTRY_R:
+            return (edges.near(ctr[0], ctr[1], far), ctr[0], ctr[1],
+                    edges.closest(ctr[0], ctr[1], far)[1:])
+    c, x, y = _region_room((ring, []), edges)
+    return c, x, y, (edges.closest(x, y, far)[1:] if c > 0 else None)
 
 
 def _slot(face):
@@ -4886,7 +5391,7 @@ def _make_layout(design, a, plan, warnings):
                         'the tab chains follow the largest such loop, so check them')
     pieces = _clockwise(_loop_pieces(loop))
     if plan['outline']:
-        tabs = _place_tabs(pieces, width)
+        tabs = _place_tabs(pieces, width, plan['tab']['count'], _slope_boxes(a))
         if tabs is None:
             raise RuntimeError('no straight or arc edge of the outline is long enough for a '
                                '%g mm tab' % plan['tab']['width'])
@@ -4943,8 +5448,14 @@ def _make_layout(design, a, plan, warnings):
         entry = sk.sketchPoints.add(outside(_flat(_point_on(pc, pc['len'] / 2)),
                                             _direction(pc, pc['len'] / 2, pc['len'])))
     ends = _end_chains(sk, a, pieces, plan) if plan.get('ends') else []
+    # with the 6 mm end mill: the regions it clears, which the rest of the layout leaves alone
+    levels = plan['levels'] = (_plan_levels(root, a, plan, warnings)
+                               if plan.get('rough') == '6' else {'floors': set(), 'windows': set()})
 
     pocket_entries = {}
+    # pocket floors open to the side some of whose passes build leaves out:
+    # copper stays on them, which a deburr's bit would rub (_chamfer_ops)
+    uncleared = set()
     narrow = set()  # closed pockets the end mill fits, too narrow for a pocket toolpath's entry
     angle = Tools().tip_angle(DRILL_3175)
     for f in a['floors']:
@@ -4987,7 +5498,13 @@ def _make_layout(design, a, plan, warnings):
     # centre, where a pocket mills the window; or, with too little room there for a
     # pocket to enter, on the path of a contour that cuts it
     window_entries = []  # {'point', 'pocket': True for a pocket, False for a contour} or None
-    for w in a['windows']:
+    window_sketches = []  # each window's loop, which its cuts select (_sel_regions)
+    for i, w in enumerate(a['windows']):
+        ws = root.sketches.add(root.xYConstructionPlane)
+        ws.name = LAYOUT_SKETCH + ' window %d' % i
+        ws.isVisible = False
+        _draw_face(ws, w['face'])
+        window_sketches.append({'sketch': ws})
         c, x, y, q = _window_entry(w['loop'])
         if c >= ENTRY_R:
             window_entries.append({'point': sk.sketchPoints.add(adsk.core.Point3D.create(x, y, 0)),
@@ -5000,8 +5517,15 @@ def _make_layout(design, a, plan, warnings):
             window_entries.append(None)
             warnings.append('window at z=%g mm is narrower than the end mill; it gets no '
                             'entry hole' % w['z'])
-    shelves = _shelf_regions(root, a, sk, pocket_entries)
+    # where the 6 mm end mill roughs, it cuts windows by a helix, and no hole is drilled in them
+    shelves = _shelf_regions(root, a, sk, pocket_entries,
+                             () if plan.get('rough') == '6' else window_entries)
     _merge_entries(pocket_entries)
+    # no hole where the 6 mm end mill has emptied the column by then: the 3.175 mm end mill goes straight down there
+    for e in pocket_entries.values():
+        g = e['point'].geometry
+        if e['drill'] and _emptied(levels, e['side'], g.x, g.y, e['depth'], TOOL_R):
+            e['drill'] = False
     # a pocket entry on a window's through hole, on either side, enters there undrilled
     for we in window_entries:
         if we is None:
@@ -5011,18 +5535,6 @@ def _make_layout(design, a, plan, warnings):
             p = e['point'].geometry
             if e['drill'] and math.hypot(p.x - wp.x, p.y - wp.y) < 0.05:
                 e['point'], e['drill'] = we['point'], False
-    # a window under a shelf region is cleared down to the region's floor by the
-    # region's pocket; the window starts there
-    window_tops = []
-    for w, we in zip(a['windows'], window_entries):
-        best = None
-        if we is not None:
-            wp = we['point'].geometry
-            for r in {id(r): r for r in shelves.values()}.values():
-                if r['side'] == 'top' and _in_profile(r['rings'], wp.x, wp.y) and \
-                        r['z'] < w['z'] - 1e-6 and (best is None or r['z'] < best['z']):
-                    best = r
-        window_tops.append(best['face'] if best else None)
     # slots the 3.175 end mill can't enter: a small end mill as wide as the slot
     # cuts along it from the open end, whose stock a deeper cut has cleared, and
     # then mills each shallower pocket the slot's closed end reaches into, entering
@@ -5088,12 +5600,22 @@ def _make_layout(design, a, plan, warnings):
     ring = _loop_ring(loop)
     window_rings = [_loop_ring(w['loop']) for w in a['windows']]
     open_passes = {}
+    closed_open = set()  # floors open to the side that no pass cuts, pocketed as closed ones
     a_floors = a['floors']
     step = 0.6 * ENDMILL_D / 10
     for f in a_floors:
         if f['role'] != 'pocket' or not f['side_open']:
             continue
         fc = _floor_face(f)
+        if f['face'].tempId in levels['floors']:
+            # the 6 mm end mill clears it, past its open side: no pass along its walls, and its finishing pass pockets it inside its outline, entering where it is most open
+            c, x, y, _ = _pocket_entry(f['face'])
+            pocket_entries[f['face'].tempId] = {
+                'point': sk.sketchPoints.add(adsk.core.Point3D.create(x, y, 0)),
+                'side': f['side'], 'depth': f['depth'], 'drill': False}
+            closed_open.add(f['face'].tempId)
+            open_passes[f['face'].tempId] = []
+            continue
         runs, reach = _open_walls(fc)
         n = max(1, math.ceil((reach + 0.01 - 2 * TOOL_R) / step) + 1)
         # a pass must keep a tool radius off every wall above the floor, not
@@ -5151,6 +5673,8 @@ def _make_layout(design, a, plan, warnings):
                 warnings.append('the pass %g mm round the islands of the pocket open to the '
                                 'side at z=%g mm is left out (%s), so check that pocket'
                                 % (mm(d), f['z'], why))
+            if left_out or missed:
+                uncleared.add(f['face'].tempId)
             passes += [(0, pth) for pth, _ in joined]
             for j, e in enumerate(e for _, e in joined if e is not None):
                 pocket_entries[(f['face'].tempId, 'island', j)] = {
@@ -5158,8 +5682,26 @@ def _make_layout(design, a, plan, warnings):
                     'side': f['side'], 'depth': f['depth'], 'drill': True}
         paths = [pth for k, pth in sorted(passes, key=lambda kp: kp[0])]
         if not paths:
-            warnings.append('the pocket open to the side at z=%g mm has no walls to run '
-                            'passes along, so nothing cuts it' % f['z'])
+            # no pass can be made: pocket the floor as a closed pocket instead,
+            # entered down a hole drilled where it is most open, as long as the
+            # end mill's entry fits there and nothing above it is in the way; it
+            # is pocketed inside its outer loop (_sel_pocket_regions), so only a
+            # floor with no inner loop, which that would pocket over
+            c, x, y, _ = _pocket_entry(f['face'])
+            up = _normal(f['face']).z > 0
+            if f['face'].loops.count == 1 and c >= ENTRY_R and _column_clear(f['face'].body, x, y, f['face'].pointOnFace.z,
+                                              up, TOOL_R - 0.0005):
+                pocket_entries[f['face'].tempId] = {
+                    'point': sk.sketchPoints.add(adsk.core.Point3D.create(x, y, 0)),
+                    'side': f['side'], 'depth': f['depth'], 'drill': True}
+                closed_open.add(f['face'].tempId)
+                warnings.append('the pocket open to the side at z=%g mm has no walls to run '
+                                'passes along: it is pocketed as a closed pocket instead, entered '
+                                'down a hole at x, y = (%.2f, %.2f) mm, so check it'
+                                % (f['z'], mm(x), mm(y)))
+            else:
+                warnings.append('the pocket open to the side at z=%g mm has no walls to run '
+                                'passes along, so nothing cuts it' % f['z'])
         open_passes[f['face'].tempId] = paths
     # the holes' centres, where a pocket that cuts a hole enters (hole_pocket)
     hole_centres = {h['face'].tempId: sk.sketchPoints.add(adsk.core.Point3D.create(
@@ -5167,8 +5709,10 @@ def _make_layout(design, a, plan, warnings):
     return {'sketch': sk, 'corner': corner, 'tabs': tab_chains, 'shelves': shelves,
             'entry': entry, 'hole_centres': hole_centres, 'ends': ends, 'pocket_entries': pocket_entries, 'narrow': narrow,
             'outline': pieces,
-            'window_entries': window_entries, 'window_tops': window_tops, 'slots': slots,
-            'small_pockets': small_pockets, 'open_passes': open_passes}
+            'window_entries': window_entries, 'window_sketches': window_sketches, 'slots': slots,
+            'uncleared': uncleared,
+            'small_pockets': small_pockets, 'open_passes': open_passes,
+            'closed_open': closed_open}
 
 
 def _end_tool(plan):
@@ -5183,7 +5727,9 @@ def _end_chains(sk, a, pieces, plan):
     stock's sides far enough that the end mill's edge starts and ends 1 mm
     clear of them, plus the stock's tolerance (stock "tol") (conventions.md,
     "Setups"). The outline must lie on the gripped
-    sides wherever the jaws reach."""
+    sides wherever the jaws reach. Each chain's "side" is the most copper its
+    end cut side-mills (plan "end_ref" at the end the stock is set off, or plan
+    "end_stock"), or None where it slots through the stock."""
     bb = a['body'].boundingBox
     ylo, yhi = bb.minPoint.y, bb.maxPoint.y
     ends = lambda pc: (_flat(_point_on(pc, 0)), _flat(_point_on(pc, pc['len'])))
@@ -5195,7 +5741,8 @@ def _end_chains(sk, a, pieces, plan):
         return next((y for y in (ylo, yhi) if abs(p.y - y) < 1e-4 and abs(q.y - y) < 1e-4), None)
     sides = [side_of(pc) for pc in pieces]
     cx = (bb.minPoint.x + bb.maxPoint.x) / 2
-    lo, hi = cx - FX_JAW_WIDTH / 20, cx + FX_JAW_WIDTH / 20
+    jx = plan.get('stock_cx', cx)  # the vise is centred on the stock
+    lo, hi = jx - FX_JAW_WIDTH / 20, jx + FX_JAW_WIDTH / 20
     for y in (ylo, yhi):
         spans = sorted(tuple(sorted((p.x, q.x))) for pc, sy in zip(pieces, sides) if sy == y
                        for p, q in [ends(pc)])
@@ -5225,17 +5772,30 @@ def _end_chains(sk, a, pieces, plan):
         first, last = pieces[run[0]], pieces[run[-1]]
         p0, p1 = ends(first)[0], ends(last)[1]
 
-        def lead(p, pc):
-            # straight out of the stock, square to its side, so that the tool
-            # enters and leaves away from the jaws. An outline that starts
-            # with an arc centred outside the stock, such as the step of
-            # squared stock, first runs on round that arc's circle to where it
-            # is square to the side: the run-on then meets the outline without
-            # a turn towards the tool, which would keep the tool off the start
-            # of the outline
+        def lead(p, pc, out):
+            # straight out of the stock, so that the tool enters and leaves in
+            # the air. An outline that leaves the side along a slanted line,
+            # such as a chamfered corner, runs on along that line: the tool
+            # then meets the stock's end wherever the stock's length puts it.
+            # `out` is 1 where the run leaves along pc, -1 where it enters. A
+            # line within 30 degrees of the side would run on too far along
+            # it, and the run-on must stay off the jaws; failing either, it
+            # runs on square to the side instead, as does a line square to it
             s = 1 if abs(p.y - yhi) < abs(p.y - ylo) else -1
             side = yhi if s > 0 else ylo
             g = pc['edge'].geometry
+            if isinstance(g, adsk.core.Line3D):
+                u = _direction(pc, 0, pc['len'])
+                u = adsk.core.Vector3D.create(out * u.x, out * u.y, 0)
+                if 0.5 <= u.y * s < 1 - 1e-6:
+                    q = adsk.core.Point3D.create(p.x + u.x * off / (u.y * s), side + s * off, 0)
+                    if not lo - off < q.x < hi + off:
+                        return q, None, u
+            # square to the side. An outline that starts with an arc centred
+            # outside the stock, such as the step of squared stock, first runs
+            # on round that arc's circle to where it is square to the side:
+            # the run-on then meets the outline without a turn towards the
+            # tool, which would keep the tool off the start of the outline
             ext = None
             if isinstance(g, adsk.core.Arc3D) and (g.center.y - side) * s > 1e-4:
                 c, r = g.center, g.radius
@@ -5246,30 +5806,39 @@ def _end_chains(sk, a, pieces, plan):
                                              c.y + r * math.sin(a_p + da / 2), 0)
                 ext = (q, m)
                 p = q
-            return adsk.core.Point3D.create(p.x, side + s * off, 0), ext
+            return adsk.core.Point3D.create(p.x, side + s * off, 0), ext, None
         lines = sk.sketchCurves.sketchLines
         arcs = sk.sketchCurves.sketchArcs
-        (a0, e0), (a1, e1) = lead(p0, first), lead(p1, last)
+        (a0, e0, u0), (a1, e1, u1) = lead(p0, first, -1), lead(p1, last, 1)
         q0, q1 = e0[0] if e0 else p0, e1[0] if e1 else p1
-        # a side-milled end cut (plan "end_stock", see end_cut) plunges at the
-        # start of each full-depth pass instead of entering the stock from the
-        # side at the cutting feed: no run-on, so it starts where the outline
-        # (or the run round its arc) is square to the side
-        plunge = bool(plan.get('end_stock'))
+        mid = sum(q.x for i in run for q in ends(pieces[i])) / (2 * len(run))
+        ref = plan.get('end_ref')
+        side_mm = ref[1] if ref and (mid > cx) == (ref[0] > 0) else plan.get('end_stock')
+        # a side-milled end cut (see end_cut) plunges at the start of each
+        # full-depth pass instead of entering the stock from the side at the
+        # cutting feed: no run-on square to the side, so it starts where the
+        # outline (or the run round its arc) is square to the side. A run-on
+        # along a slanted line stays: it meets the stock at its corner
+        plunge = side_mm is not None
         head = [arcs.addByThreePoints(e0[0], e0[1], p0)] if e0 else []
         tail = [arcs.addByThreePoints(p1, e1[1], e1[0])] if e1 else []
-        if plunge:
-            a0, a1 = q0, q1
+        if plunge and not u0:
+            a0 = q0
         else:
             head = [lines.addByTwoPoints(a0, q0)] + head
+        if plunge and not u1:
+            a1 = q1
+        else:
             tail = tail + [lines.addByTwoPoints(q1, a1)]
-        if plunge and not e0:
+        if u0:
+            d = adsk.core.Vector3D.create(-u0.x, -u0.y, 0)
+        elif plunge and not e0:
             d = _direction(first, 0, first['len'])
         else:
             s0 = 1 if abs(p0.y - yhi) < abs(p0.y - ylo) else -1
             d = adsk.core.Vector3D.create(0, -s0, 0)
         xs = [a0.x, a1.x] + [q.x for i in run for q in ends(pieces[i])]
-        out.append({'curves': head + curves + tail, 'start': a0, 'dir': d,
+        out.append({'curves': head + curves + tail, 'start': a0, 'dir': d, 'side': side_mm,
                     'box': (min(xs), min(a0.y, a1.y), max(xs), max(a0.y, a1.y))})
     return out
 
@@ -5318,7 +5887,7 @@ def _ring_clearance(rings, x, y):
     return best
 
 
-def _shelf_regions(root, a, sk, pocket_entries):
+def _shelf_regions(root, a, sk, pocket_entries, window_entries=()):
     """For each shelf floor, the pocket opening just above it, sketched as a closed chain.
 
     A shelf is pocketed with the deeper pocket it steps down into, as one region
@@ -5330,8 +5899,14 @@ def _shelf_regions(root, a, sk, pocket_entries):
     which _make_layout gave it; else it gets no hole of its own, and the small
     end mill's rest machining comes in through the gap. Each region's 'keys'
     name its entries in pocket_entries.
+
+    A region that takes in a window is entered at the window's entry hole instead, where the end mill has room there.
+    That hole goes through the part, so it leaves no dimple in a floor, and the pocket needs no hole of its own.
+    `window_entries` are the windows' entries whose holes T1 drills (_make_layout).
     """
     out = {}
+    tools = Tools()
+    t1_reach = next(d[2] for d in tools.drills() if d[0] == DRILL_3175) - 0.5 - tools.tip_length(DRILL_3175)
     by_level = {}
     for f in a['floors']:
         if f.get('shelf') and not f.get('joined'):
@@ -5361,7 +5936,14 @@ def _shelf_regions(root, a, sk, pocket_entries):
             if k not in regions:
                 curves = [pc.sketchEntity for pc in rings[2].profileCurves]
                 ctr = _centroid(rings[0])
-                if ctr is not None and _in_profile(rings, *ctr) and \
+                # the first stage of a window's entry hole is as deep as T1 reaches
+                through = [] if f['depth'] > t1_reach + 1e-6 else [
+                    (_ring_clearance(rings, g.x, g.y), (g.x, g.y))
+                    for g in (we['point'].geometry for we in window_entries if we is not None)
+                    if _in_profile(rings, g.x, g.y)]
+                if through and max(through)[0] >= ENTRY_R:
+                    pt = max(through)[1]
+                elif ctr is not None and _in_profile(rings, *ctr) and \
                         _ring_clearance(rings, *ctr) >= ENTRY_R:
                     pt = ctr
                 else:
@@ -5379,9 +5961,19 @@ def _shelf_regions(root, a, sk, pocket_entries):
                 ccw = sum(r0[i - 1][0] * r0[i][1] - r0[i][0] * r0[i - 1][1]
                           for i in range(len(r0))) > 0
                 pc0 = rings[2].profileCurves.item(0)
-                s0 = pc0.sketchEntity.startSketchPoint.geometry
-                if math.hypot(s0.x - r0[0][0], s0.y - r0[0][1]) > 1e-4:
-                    ccw = not ccw
+                ent = pc0.sketchEntity
+                if hasattr(ent, 'startSketchPoint'):
+                    s0 = ent.startSketchPoint.geometry
+                    if math.hypot(s0.x - r0[0][0], s0.y - r0[0][1]) > 1e-4:
+                        ccw = not ccw
+                else:
+                    # a closed sketch curve (a circle or an ellipse) has no start point:
+                    # compare its direction at the ring's first point with the ring's first step
+                    ev = ent.geometry.evaluator
+                    ok, t = ev.getParameterAtPoint(adsk.core.Point3D.create(r0[0][0], r0[0][1], 0))
+                    ok, d = ev.getFirstDerivative(t)
+                    if d.x * (r0[1][0] - r0[0][0]) + d.y * (r0[1][1] - r0[0][1]) < 0:
+                        ccw = not ccw
                 regions[k] = ({'curves': curves, 'clockwise': not ccw, 'keys': [],
                                'rings': (rings[0], rings[1], None), 'side': side, 'z': z,
                                'face': f['face']}, pt,
@@ -5548,8 +6140,30 @@ def _slot_order(needed):
             return 0
         if desc == ENDMILL:
             return 1 if key == 'rough' else 2
-        return 3
+        return 4 if desc in SHANK_6MM else 3
     return sorted(needed, key=rank)  # stable, so the rest keep their order of use
+
+
+def _shared_slots(wanted, per_side, first):
+    """{(desc, key): slot} for tools that share a slot between the setups, or {}
+    when every 1/8" shank tool has a slot of its own in the tool changer's six
+    (conventions.md, "Tool slots"). Otherwise a tool both setups use keeps a
+    slot of its own, from `first` on; a tool only the top uses takes the next
+    one, and a tool only the bottom uses takes, in order of use, the slots after
+    the shared ones again, so the operator swaps those at the flip."""
+    if len(per_side) < 2:
+        return {}
+    fixed = {(DRILL_3175, DRILL_3175), (DRILL_3175, None), (ENDMILL, 'rough'), (ENDMILL, 'finish')}
+    small = [n for n in _slot_order(wanted) if n not in fixed and n[0] not in SHANK_6MM]
+    if first + len(small) - 1 <= 6:
+        return {}
+    top, bottom = set(per_side[0]), set(per_side[1])
+    both = [n for n in small if n in top and n in bottom]
+    out = {n: first + i for i, n in enumerate(both)}
+    for only in ([n for n in small if n not in bottom], [n for n in small if n not in top]):
+        for i, n in enumerate(only):
+            out[n] = first + len(both) + i
+    return out
 
 
 class _Side:
@@ -5594,6 +6208,22 @@ class _Side:
                     self.thickness + 0.5, self.m)
             return self.at(which, far_face, -0.5)
         self.through_part = through_part
+        # with the 6 mm end mill: this setup's level regions, and the floors and windows its passes cut, which get no rough pass here
+        levels = plan.get('levels') or {}
+        self.levels = levels.get(side, [])
+        self.by_6mm = lambda f: f['face'].tempId in levels.get('floors', ())
+        windows = levels.get('windows', ())
+
+        def window_by_6mm(w):
+            # one of its passes cuts the window through, or a region here has been cut over the window as deep as this setup cuts it
+            if a['windows'].index(w) in windows:
+                return True
+            ring = _loop_ring(w['loop'])
+            return any(r['fit'] and r['cut6'] is not None and
+                       r['cut6'] >= self.window_depth - 1e-6 and
+                       all(_within(r['rings'], x, y) for x, y in ring[::max(1, len(ring) // 12)])
+                       for r in self.levels)
+        self.window_by_6mm = window_by_6mm
 
     def _hole_plan(self):
         """Which tool cuts each hole: drill, bore, pocket or thread mill."""
@@ -5603,6 +6233,34 @@ class _Side:
         # conventions.md says; one no tool fits is skipped, with a warning
         self.drilled, self.bored, self.tapped = [], [], []
         self.drills = b.tools.drills()
+        self.half = set()  # id() of the through holes drilled half from each side
+
+        def half_drill(h):
+            """The drill for a through hole that no tool cuts whole, drilled from both sides to HOLE_OVERLAP past its middle.
+            Each setup drills no deeper than the drill reaches: its flute less 0.5 mm and its point."""
+            if not h['through'] or self.plan['sides'] < 2:
+                return None
+            tip = (lambda d: 0.0) if b.dry else b.tools.tip_length
+            fits = [d for d in self.drills
+                    if h['dia'] - DRILL_UNDER - 1e-6 <= d[1] <= h['dia'] + DRILL_OVER
+                    and d[2] - 0.5 - tip(d[0]) >= h['depth'] / 2 + HOLE_OVERLAP - 1e-6]
+            return min(fits, key=lambda d: abs(d[1] - h['dia']))[0] if fits else None
+
+        whole = lambda h: [d for d in self.drills
+                           if h['dia'] - DRILL_UNDER - 1e-6 <= d[1] <= h['dia'] + DRILL_OVER
+                           and d[2] >= h['depth'] + 0.5]
+        if not self.top:
+            # the other half of the holes the top setup drills to their middle
+            for h in self.a['holes']:
+                if h['side'] != 'top' or h['thread'] or self.taps.get('%g' % h['dia']) or whole(h) \
+                        or h['dia'] > ENDMILL_D + 0.1 \
+                        or _small_choice(self.plan, _small_fits(h['dia'] / 2 - 0.05, h['depth']))[0]:
+                    continue
+                d = half_drill(h)
+                if d:
+                    self.drilled.append((h, d))
+                    self.half.add(id(h))
+        halves = []
         for h in holes:
             t = h['thread'] or self.taps.get('%g' % h['dia'])
             if t:
@@ -5611,9 +6269,7 @@ class _Side:
                     continue
                 self.tapped.append((h, t))
                 continue
-            match = [d for d in self.drills
-                     if h['dia'] - DRILL_UNDER - 1e-6 <= d[1] <= h['dia'] + DRILL_OVER
-                     and d[2] >= h['depth'] + 0.5]
+            match = whole(h)
             if match:
                 best = min(match, key=lambda d: abs(d[1] - h['dia']))  # the closest in diameter
                 self.drilled.append((h, best[0]))
@@ -5623,9 +6279,19 @@ class _Side:
                 em, d = _small_choice(self.plan, _small_fits(h['dia'] / 2 - 0.05, h['depth']))
                 if em:
                     self.bored.append((h, (em, None), None))
+                elif half_drill(h):
+                    self.drilled.append((h, half_drill(h)))
+                    self.half.add(id(h))
+                    halves.append(h)
                 else:
                     warnings.append('no tool for %.2f mm hole at (%g, %g); skipped'
                                     % (h['dia'], h['x'], h['y']))
+        if halves and not b.dry:
+            warnings.append('%d through hole%s deeper than the drill reaches: each setup drills '
+                            'to %g mm past the middle, so the two halves meet as well as the '
+                            'flipped part is aligned; at x, y = %s mm'
+                            % (len(halves), ' is' if len(halves) == 1 else 's are', HOLE_OVERLAP,
+                               ', '.join('(%g, %g)' % (h['x'], h['y']) for h in halves)))
         # taps with no matching drill (M4) are drilled, then bored to the modelled
         # diameter, as threads.toml says
         self.tap_bored = [(h, t) for h, t in self.tapped if THREADS[t][1] is None]
@@ -5650,9 +6316,10 @@ class _Side:
             if thin:
                 warnings.append("a blind hole's dimple comes within 0.2 mm of the part's other "
                                 'face, or through it, under a hole %g mm deep' % max(thin))
-        # T1 drills at most its flute length less 0.5 mm into the material it starts
-        # in; deeper holes go down in stages with the cut that uses them (_stage_plan)
-        self.reach = next(d[2] for d in self.drills if d[0] == DRILL_3175) - 0.5
+        # T1 drills at most its flute length less 0.5 mm into the material it starts in, point and all; deeper holes go down in stages with the cut that uses them (_stage_plan).
+        # Its point, which goes below the depth it drills at full width, counts: without it, the portaPLUTO midplate's window entry hole went 7.64 mm into the copper with a 7.4 mm flute
+        self.reach = next(d[2] for d in self.drills if d[0] == DRILL_3175) - 0.5 - (
+            b.tools.tip_length(DRILL_3175) if not b.dry else 0.0)
 
     def _entries(self):
         """The entry holes, the tab band's heights and the staged cuts."""
@@ -5707,6 +6374,10 @@ class _Side:
             return b.op(setup, 'drill', DRILL_3175, name, params,
                         self.points([self.lay['entry']] if self.lay else []))
         self.entry_drill = entry_drill
+        if plan.get('rough') == '6' and plan['outline']:
+            # the 6 mm end mill ramps into the outline cut along it and into the
+            # face by a helix: no entry hole (outline_6mm)
+            self.entry_seq = [k for k in self.entry_seq if k[0] != 'drill']
         if self.entry_seq and self.entry_seq[0][0] == 'drill':
             self.ops['main'].append(self.entry_drill(*self.entry_seq[0][1:]))
             if plan['face'] and m > self.entry_seq[0][2] + 1e-6:
@@ -5753,12 +6424,16 @@ class _Side:
                                 'other face, or through it, under a floor %g mm deep'
                                 % max(thin))
         self.pocket_bands = []  # (top, bottom or None for the floors, [(point, drill bottom)])
+        # a stage above the floor takes the drill's whole point below the depth it drills to, so it stops where the point ends no deeper than the dimple does
+        tip = cone * DRILL_D / ENTRY_CONE_D
+        stage = lambda p, d: d if below_at.get(id(p), cone) is None else d + below_at.get(id(p), cone) - tip
         t = -self.allow
         while True:
             bot = t + self.reach
             last = not any(d > bot + 1e-6 for _, d in holes_in)
             self.pocket_bands.append((t, None if last else bot,
-                                      [(p, min(bot, d)) for p, d in holes_in if d > t + 1e-6]))
+                                      [(p, d if d <= bot + 1e-6 else min(bot, stage(p, d)))
+                                       for p, d in holes_in if d > t + 1e-6]))
             if last:
                 break
             t = bot
@@ -5809,10 +6484,32 @@ class _Side:
                               key=lambda f: f['depth'])
         self.narrow = [f for f in self.pockets if lay and f['face'].tempId in lay['narrow']
                        and f['face'].tempId not in lay['shelves']]
-        self.windows = [w for w in self.a['windows']] if top else []
+        # a window deeper than T1 reaches, in a part with a bottom setup, is
+        # milled from the top only as deep as T1 drills its entry hole there, and
+        # from the bottom the rest, 0.5 mm into the top's cut, so that no stage
+        # drills on down from a milled floor at the top
+        split = self.split_windows()
+        if self.plan.get('snip') and self.a['windows']:
+            # snip-off tabs: the bottom setup holds the part by itself, so every
+            # window is split, by the 3.175 mm end mill's reach: from the top as
+            # deep as its flute reaches from the stock's top (0.5 mm short of
+            # it), even below a shelf, and from the bottom the rest; T1 drills
+            # each stage's entry (later_drills). On the portaPLUTO midplate,
+            # cut whole from the top, it went 12.8 mm deep with a 12 mm flute
+            reach = END_ENDMILLS[0][2] - 0.5 - self.plan['margin_top']
+            self.windows = list(self.a['windows'])
+            self.window_depth = (reach if top
+                                 else self.thickness - reach + WINDOW_OVERLAP)
+        elif split:
+            self.windows = list(self.a['windows'])
+            self.window_depth = (self.reach if top
+                                 else self.thickness - self.reach + WINDOW_OVERLAP)
+        else:
+            self.windows = [w for w in self.a['windows']] if top else []
+            self.window_depth = self.thickness + 0.5
         self.entry = [lay['entry']] if lay else []
         if self.plan.get('ends') and top:
-            ops['main'].append(self.end_cut('rough', 'true', ''))
+            ops['main'].extend(self.end_cut('rough', 'true', ''))
         if self.facing:
             ops['main'].append(self.face_op('rough', 'true', '', allow))
         # floors the small end mills cut through slots (see below)
@@ -5864,22 +6561,39 @@ class _Side:
                 if THREADS[t][1]:
                     by_drill.setdefault(THREADS[t][1], []).append(h)
             for desc, hs in by_drill.items():
-                for through in (True, False):
-                    sub = [h for h in hs if h['through'] == through]
-                    if not sub:
-                        continue
-                    params = dict(DRILL, **_drill_ends(through), **self.from_hole_top(sub))
-                    if floor:
-                        # the floor still carries the rough pocket's allowance
-                        params['topHeight_offset'] = '%gmm' % POCKET_FLOOR_ALLOWANCE
-                    if not through:
-                        # full diameter to the bottom: the drill's point goes below it
-                        params['drillTipThroughBottom'] = 'true'
-                        self.blind_tip_warning(desc, sub)
-                    out.append(b.op(
-                        setup, 'drill', desc,
-                        'Drill ' + desc.split('*')[0] + ('' if through else ' (blind)'),
-                        params, _sel_faces('holeFaces', [h['face'] for h in sub])))
+                kind = lambda h: 'half' if id(h) in self.half else h['through']
+                for through in (True, False, 'half'):
+                    sub = [h for h in hs if kind(h) == through]
+                    if through == 'half':
+                        # one operation per depth: each stops at full width HOLE_OVERLAP past its hole's middle
+                        subs = {}
+                        for h in sub:
+                            mid = self.depth_of((h['z0'] + h['z1']) / 2)
+                            subs.setdefault(round(mid + HOLE_OVERLAP, 3), []).append(h)
+                        subs = sorted(subs.items())
+                    else:
+                        subs = [(None, sub)] if sub else []
+                    for depth, sub in subs:
+                        params = dict(DRILL, **_drill_ends(through is True), **self.from_hole_top(sub))
+                        if floor:
+                            # the floor still carries the rough pocket's allowance
+                            params['topHeight_offset'] = '%gmm' % POCKET_FLOOR_ALLOWANCE
+                        if through is False:
+                            # full diameter to the bottom: the drill's point goes below it
+                            params['drillTipThroughBottom'] = 'true'
+                            self.blind_tip_warning(desc, sub)
+                        if through == 'half':
+                            params.update(_bottom_below_part_top(depth, self.m),
+                                          drillTipThroughBottom='true')
+                        op = b.op(
+                            setup, 'drill', desc,
+                            'Drill ' + desc.split('*')[0] + {True: '', False: ' (blind)',
+                                                             'half': ' (half)'}[through],
+                            params, _sel_faces('holeFaces', [h['face'] for h in sub]))
+                        if op is not None and not floor:
+                            op.on_face = True  # see _side_ops
+                            op.holes = sub
+                        out.append(op)
             return out
         self.drill_ops = drill_ops
         # closed pockets with no room for the 3.175's entry hole: a small end mill
@@ -5953,7 +6667,12 @@ class _Side:
             bands = self.entry_seq if which == 'rough' else [('mill', 0, self.outline_depth[top])]
             # the 6 mm end mill finishes within its one operation (end_cut)
             if plan.get('ends') and top and which == 'finish' and plan['end_tool'] == ENDMILL:
-                ops['main'].append(self.end_cut(which, multi, suffix))
+                ops['main'].extend(self.end_cut(which, multi, suffix))
+            if plan['outline'] and plan.get('rough') == '6' and which == 'rough':
+                op = self.outline_6mm()
+                if op is not None:
+                    ops['main'].append(op)
+                bands = []
             for kind, s, e in bands if plan['outline'] else []:
                 if kind == 'drill':
                     ops['main'].append(self.entry_drill(s, e))
@@ -5974,12 +6693,34 @@ class _Side:
                 self._slot_ops()
                 ops['main'] += self.drill_ops(True)
                 ops['main'] += self.small_pockets('finish')
-            if self.pockets:
+            # the 6 mm end mill's floors get no rough pass here (_level_ops)
+            pockets = [f for f in self.pockets if not (which == 'rough' and self.by_6mm(f))]
+            if which == 'finish':
+                done = self.open_finish(multi, suffix)
+                pockets = [f for f in pockets if f['face'].tempId not in done]
+            if pockets:
                 shelves = lay['shelves'] if lay else {}
                 # what a pocket op selects: the plain floors, and one chain per shelf
                 # region, though several shelves share it; each with its depth and entry
                 units = []  # (floor face or None, chain or None, depth, [entry points], side-open)
-                for f in self.pockets:
+                # the tops of bosses standing in a deeper pocket's floor: not
+                # pocketed inside their own outline, which leaves copper in each
+                # of their rounded corners tighter than the end mill, full
+                # height above the top (the portaPLUTO midplate), but by the
+                # deeper pocket inside its outer loop down to the top, before
+                # that pocket mills round the boss
+                floor_ids = {f['face'].tempId for f in self.pockets}
+                bosses = []  # (boss top floor, the floor it stands on, entry points)
+                for f in pockets:
+                    g = None if f in self.narrow or f.get('joined') or f['side_open'] \
+                        else _boss_base(f['face'], floor_ids)
+                    if g is not None:
+                        e = self.side_entries.get(f['face'].tempId)
+                        bosses.append((f, g, [e['point']] if e and e['point'] else []))
+                boss_ids = {f['face'].tempId for f, _, _ in bosses}
+                for f in pockets:
+                    if f['face'].tempId in boss_ids:
+                        continue
                     if f in self.narrow or f.get('joined'):
                         continue  # a joined floor: the open floor's passes cut it
                     e = self.side_entries.get(f['face'].tempId)
@@ -5987,8 +6728,16 @@ class _Side:
                     if c is None and f['face'].tempId in self.slot_floors:
                         continue  # too narrow for the 3.175: a small end mill cuts it, by its slot
                     if c is None:
+                        # a floor open to the side that no pass cuts is pocketed as
+                        # a closed one (see _make_layout)
+                        is_open = f['side_open'] and not (
+                            lay and f['face'].tempId in lay.get('closed_open', ()))
                         units.append((f['face'], None, f['depth'],
-                                      [e['point']] if e and e['point'] else [], f['side_open']))
+                                      [e['point']] if e and e['point'] else [], is_open))
+                        if f['side_open'] and not is_open and lay and \
+                                lay['open_passes'].get(f['face'].tempId):
+                            # its passes along the walls too (see _make_layout)
+                            units.append((f['face'], None, f['depth'], [], True))
                     elif all(c is not u[1] for u in units):
                         ents = self.side_entries
                         units.append((None, c, f['depth'],
@@ -6048,6 +6797,22 @@ class _Side:
                         if self.staged_pockets and which == 'rough':
                             name += (' %g mm to the floors' % round(max(t, 0), 2) if floor
                                      else ' %g to %g mm' % (round(max(t, 0), 2), round(bot, 2)))
+                        if floor and not side_open:
+                            # one pass per floor and height, however many bosses of that height stand on the floor
+                            tops = {}
+                            for bf, g, ents in bosses:
+                                in_band = bf['depth'] > t + 1e-6 and (
+                                    bot is None or bf['depth'] <= bot + 1e-6)
+                                if in_band:
+                                    pts = tops.setdefault((g.tempId, round(bf['depth'], 3)),
+                                                          (bf, g, []))[2]
+                                    pts += [p for p in ents if all(p is not q for q in pts)]
+                            for bf, g, ents in tops.values():
+                                bp = dict(params, **self.at('bottom', bf['face']))
+                                ops['main'].append(b.op(
+                                    setup, 'pocket2d', tk,
+                                    'Pockets to %g mm' % round(bf['depth'], 3) + suffix, bp,
+                                    _both(_sel_outer_loop(g), _sel_faces('predrillPositions', ents))))
                         if side_open:
                             # Fusion picks where a pocket enters an open pocket, and it
                             # plunges with the tool's edge in uncut stock: contour passes
@@ -6076,8 +6841,10 @@ class _Side:
                                     cparams.update({k: v for k, v in params.items()
                                                     if k.startswith('bottomHeight')})
                                 nm = name if len(by_depth) == 1 else name + ' %g mm' % dep
-                                ops['main'].append(b.op(setup, 'contour2d', tk, nm, cparams,
-                                                        _sel_paths(paths)))
+                                q_ = b.op(setup, 'contour2d', tk, nm, cparams, _sel_paths(paths))
+                                if isinstance(q_, _Pending):
+                                    q_.open_floors = [u[0] for u in grp if u[0] is not None]
+                                ops['main'].append(q_)
                             continue
                         # a region inside a shallower one is roughed from that one's rough
                         # floor, and its finishing pass leaves the deeper regions inside it
@@ -6086,13 +6853,15 @@ class _Side:
                         if which == 'rough' and floor:
                             groups = []
                             for u in us:
-                                w = _enclosing(u, inside, t, bot)
-                                g = next((g for g in groups if g[0] is w), None)
+                                # the shelf region it lies in, or the depth (mm) the 6 mm end mill has cleared above it
+                                w = _enclosing(u, inside, t, bot) or self.cleared_above(u, t)
+                                g = next((g for g in groups if g[0] is w or g[0] == w), None)
                                 if g is None:
                                     groups.append((w, [u], []))
                                 else:
                                     g[1].append(u)
-                            groups.sort(key=lambda g: -1 if g[0] is None else g[0][2])
+                            groups.sort(key=lambda g: -1 if g[0] is None else
+                                        g[0] if isinstance(g[0], float) else g[0][2])
                         elif floor:
                             held = [(u, [w for w in inside if _enclosing(w, inside, t, bot) is u])
                                     for u in us if u[1] is not None]
@@ -6108,6 +6877,10 @@ class _Side:
                                 nm = name + ' at %g mm' % round(parent[2], 2)
                                 sel = _sel_stock_contours([parent[1]], [w[1] for w in out if w[1]],
                                                           [w[0] for w in out if not w[1]], top)
+                            elif isinstance(parent, float):
+                                gp = dict(params, **_top_below_part_top(
+                                    parent - POCKET_FLOOR_ALLOWANCE, m))
+                                nm = name + ' from %g mm' % round(parent, 2)
                             elif parent is not None:
                                 gp = dict(params, **self.at('top', parent[1]['face'],
                                                             POCKET_FLOOR_ALLOWANCE))
@@ -6119,7 +6892,8 @@ class _Side:
                                         pts.append(p)
                             ops['main'].append(b.op(setup, 'pocket2d', tk, nm, gp, _both(
                                 _sel_pocket_regions([u[0] for u in gu if u[0] is not None],
-                                                    [u[1] for u in gu if u[1] is not None], top),
+                                                    [u[1] for u in gu if u[1] is not None], top,
+                                                    lay.get('closed_open', ()) if lay else ()),
                                 _sel_faces('predrillPositions', pts), sel)))
             if which == 'rough':
                 ops['main'] += self.pre_drills(
@@ -6152,13 +6926,36 @@ class _Side:
             if which == 'rough':
                 ops['main'] += self.small_pockets('rough')
             if self.windows:
+                stage_drills = set()  # each stage's entry holes, drilled once for all windows
                 for w in self.windows:
+                    if which == 'rough' and self.window_by_6mm(w):
+                        continue  # the 6 mm end mill's, and its rest pass's (_level_ops)
                     e = self.window_entry(w)
-                    below = lay['window_tops'][a['windows'].index(w)] if lay else None
-                    start = (self.at('top', below) if below is not None else
-                             self.top_at(0) if self.depth_of(w['z']) < 1e-6 else
-                             self.at('top', w['face']))
-                    if which == 'rough' and (e is None or e['pocket']):
+                    # from the floor of the pocket it opens in, which that pocket's cut has cleared it down to
+                    start = self.top_at(w['under'][self.side])
+                    stages = getattr(self, 'window_stages', [])
+                    if which == 'rough' and (e is None or e['pocket']) and stages and \
+                            (w['under'][self.side] < 1e-6 or (self.plan.get('snip') and top)):
+                        # deeper than the drill reaches: pocket down to each stage's
+                        # depth, then drill on from that floor (later_drills drilled
+                        # the first stage)
+                        for kind, s, d in stages:
+                            if kind == 'drill':
+                                if (s, d) not in stage_drills:
+                                    stage_drills.add((s, d))
+                                    ops['main'].append(self.window_drill(s, d))
+                                continue
+                            params = dict(POCKET, doMultipleDepths=multi)
+                            params.update(start if s < 1e-6 else self.top_at(s))
+                            params.update(self.through_part('bottom')
+                                          if d >= self.thickness + 0.5 - 1e-6
+                                          else _bottom_below_part_top(d, m))
+                            ops['main'].append(b.op(
+                                setup, 'pocket2d', tk, 'Window %g to %g mm%s'
+                                % (round(s, 2), round(d, 2), suffix), params, _both(
+                                    self.window_sel(w),
+                                    _sel_faces('predrillPositions', [e['point']] if e else []))))
+                    elif which == 'rough' and (e is None or e['pocket']):
                         # a pocket from the through hole at the window's centre; the
                         # finishing pass, with the middle cleared, a contour
                         params = dict(POCKET, doMultipleDepths=multi)
@@ -6166,7 +6963,7 @@ class _Side:
                         params.update(self.through_part('bottom'))
                         ops['main'].append(b.op(
                             setup, 'pocket2d', tk, 'Window' + suffix, params, _both(
-                                _sel_chains([w['loop']], 'pockets'),
+                                self.window_sel(w),
                                 _sel_faces('predrillPositions', [e['point']] if e else []))))
                     else:
                         params = dict(CONTOUR, doMultipleDepths=multi)
@@ -6174,10 +6971,11 @@ class _Side:
                         params.update(self.through_part('bottom'))
                         ops['main'].append(b.op(
                             setup, 'contour2d', tk, 'Window' + suffix, params, _both(
-                                _sel_chains([w['loop']]),
+                                self.window_sel(w, 'contours'),
                                 _sel_faces('entryPositions', [e['point']]) if e else None)))
             # top setup: the outline between the tabs, down through the tab band
-            if top and plan['outline']:
+            # (with the 6 mm end mill, its contour leaves Fusion's tabs instead)
+            if top and plan['outline'] and plan.get('rough') != '6':
                 params = dict(CONTOUR, doMultipleDepths=multi)
                 params.update(_top_below_part_top(a['ztop'] - self.band_top, m))
                 params.update(_bottom_below_part_top(a['ztop'] - self.chain_bot, m))
@@ -6237,17 +7035,27 @@ class _Side:
             """The enclosing shelf region (or None) and the corner cut's top height."""
             w = _enclosing((f['face'], None, f['depth']), regions, 0.0, None)
             return w, (self.at('top', w[1]['face']) if w else self.top_at(0))
-        corners = {}
+        corners, gaps = {}, set()
         for f in self.pockets:
             if f['face'].tempId in slotted:
                 continue
             r = f['corner_radius']
+            # a gap between two walls narrower than the 3.175 mm end mill takes the end mill that fits it, as a corner that tight does (_widest_tools)
+            gap = f.get('tool', ENDMILL_D) / 2
+            smallest = SMALL_ENDMILLS[-1][1] / 2
+            if gap < smallest and (r is None or r >= smallest):
+                if f['z'] not in gaps:
+                    gaps.add(f['z'])
+                    warnings.append('pocket at z=%g mm has a gap between walls narrower than '
+                                    'the %g mm end mill, the smallest in the library: the gap '
+                                    'keeps its copper' % (f['z'], 2 * smallest))
+            elif gap < ENDMILL_D / 2 - 1e-3 and (r is None or gap < r):
+                r = gap
             if r is None or r >= ENDMILL_D / 2 - 1e-3:
                 continue
             st = self.small_tool.get(f['face'].tempId)
             if st and st[1] / 2 <= r + 1e-3:
                 continue  # its own small end mill's pocket reaches the corners
-            smallest = SMALL_ENDMILLS[-1][1] / 2
             if r < smallest:
                 warnings.append('pocket at z=%g mm has sharp or R%.2f inside corners; the %g mm '
                                 'end mill leaves R%g' % (f['z'], r, 2 * smallest, smallest))
@@ -6276,7 +7084,7 @@ class _Side:
             if r < smallest:
                 warnings.append('window has sharp or R%.2f inside corners; the %g mm end mill '
                                 'leaves R%g' % (r, 2 * smallest, smallest))
-            em, d = self.corner_tool(max(r, smallest), self.thickness + 0.5)
+            em, d = self.corner_tool(max(r, smallest), self.window_depth)
             if not em:
                 warnings.append('window: corner radius %.2f mm needs a smaller tool than the '
                                 'library has, or is deeper than its flute; the 3.175 end mill '
@@ -6284,9 +7092,11 @@ class _Side:
                 continue
             params = dict(POCKET, doMultipleDepths='true', rampType="'plunge'",
                           useRestMachining='true', **self.top_at(0))
-            params.update(self.through_part('bottom'))
+            params.update(self.through_part('bottom')
+                          if self.window_depth >= self.thickness + 0.5 - 1e-6
+                          else _bottom_below_part_top(self.window_depth, self.m))
             ops['main'].append(b.op(setup, 'pocket2d', em, 'Window corners %g' % d, params,
-                                    _sel_chains([w['loop']], 'pockets')))
+                                    self.window_sel(w)))
         small = {}
         for h, rough, _ in self.bored:
             if rough[0] != ENDMILL:
@@ -6325,6 +7135,24 @@ class _Side:
         if self.facing:
             ops['main'].append(self.face_op('finish', 'false', ' (finish)', 0))
 
+    def _slope_ops(self):
+        """The sloped faces facing this setup that the chamfering bit does not cut:
+        a 3D adaptive clearing with the 3.175 mm end mill inside their silhouette,
+        leaving SLOPE_ALLOWANCE, then parallel passes of the ball end mill
+        (BALL_ENDMILLS, build's `ball`) over them (conventions.md, "Sloped faces")."""
+        faces = [s['face'] for s in self.a['sloped_faces'] if s['side'] == self.side]
+        if not faces:
+            return
+        b, setup, ops = self.b, self.setup, self.ops
+        desc, stepover = BALL_ENDMILLS[self.plan['ball']]
+        stepover = self.plan.get('ball_stepover') or stepover
+        six = self.plan.get('rough') == '6'
+        ops['main'].append(b.op(setup, 'adaptive', (ROUGH_6MM, None) if six else (ENDMILL, 'rough'),
+                                'Slopes (rough)', dict(SLOPE_ROUGH, **(SLOPE_ROUGH_6MM if six else {})),
+                                _sel_boundary(faces)))
+        ops['main'].append(b.op(setup, 'parallel', desc, 'Slopes', dict(
+            SLOPE_FINISH, stepover='%gmm' % stepover), _sel_boundary(faces)))
+
     def _chamfer_ops(self):
         """The modelled chamfers and the deburrs."""
         a, b, setup = self.a, self.b, self.setup
@@ -6336,7 +7164,7 @@ class _Side:
         # lower edge by as much as the floors and tabs below and the bit's reach allow
         # the tabs start at the outline, so an edge of the part comes within the
         # chamfering bit's reach of one only within its radius of the tab's points
-        tab_near = _near_points([(q.x, q.y) for q in (_tab_points(a, plan['tab']['width'] / 10)
+        tab_near = _near_points([(q.x, q.y) for q in (_tab_points(a, plan['tab']['width'] / 10, plan['tab']['count'])
                                                       if plan['outline'] else [])],
                                 3.175 / 20 + 0.02)
         def band_room(depth, edges=None):
@@ -6448,7 +7276,18 @@ class _Side:
                     CHAMFER_OP, chamferTipOffset='%gmm' % round(tip, 3)),
                     _sel_deburr_faces(level, face, raw, chamfered)))
             by_depth = {}
+            # a floor that keeps copper, where build leaves out some of the passes
+            # of a pocket open to the side, is not deburred: on the portaPLUTO
+            # midplate the bit's body rubbed that copper along nearly every edge
+            # of the 3 mm floor (Stock+Shoulder in Fusion's simulation), which
+            # check_cam's DB4 does not see
+            uncleared = (self.lay or {}).get('uncleared', set())
             for f in floors:
+                if f['face'].tempId in uncleared and _has_falling_edges(f['face'], chamfered):
+                    warnings.append('the pocket floor %g mm deep, where passes of the pocket '
+                                    'open to the side are left out, is not deburred: deburr '
+                                    'its edges by hand' % round(f['depth'], 3))
+                    continue
                 if f['role'] == 'pocket' and _has_falling_edges(f['face'], chamfered):
                     by_depth.setdefault(round(f['depth'], 3), []).append(f['face'])
             frame = _FOOT['outline'] if plan['outline'] else None  # the stock round the part
@@ -6498,13 +7337,117 @@ class _Side:
                 ops['main'].append(b.op(setup, 'chamfer2d', CHAMFER, 'Deburr counterbores', dict(
                     CHAMFER_OP, chamferTipOffset='%gmm' % tip), _sel_inner_contours(fl)))
 
+    def outline_6mm(self):
+        """build's "rough": 6: the outline cut by the 6 mm end mill, one 2D
+        contour per setup from the stock's top, ramping in along the contour
+        (no entry hole). The top setup's goes 0.5 mm (the tab overlap) through
+        the tab band and leaves Fusion's tabs, the band's height and the
+        overlap tall, at the tabs' centres (_tab_points); the bottom setup's
+        comes up to the band's lower face. The tabs hold the part in the stock
+        after the bottom setup, and are cut by hand (the lab's own midplate
+        program left Fusion's tabs in its outline contour)."""
+        a, b, setup, plan, tab = self.a, self.b, self.setup, self.plan, self.tab
+        top = self.top
+        params = dict(CONTOUR, doMultipleDepths='true', maximumStepdown='%gmm' % OUTLINE_STEPDOWN_6MM,
+                      doRamp='true',  # along the contour, at the ramp angle (a contour has no ramp type)
+                      topHeight_mode="'from stock top'", topHeight_offset='0mm')
+        if plan.get('snip'):
+            # snip-off tabs: the top setup cuts down to the tab band here, and
+            # through the stock at its end (outline_through); the bottom setup
+            # holds the part, cut free, by itself
+            if not top:
+                return None
+            params.update(self._to_band('bottom'))
+            return b.op(setup, 'contour2d', (ROUGH_6MM, None), 'Outline (6 mm)', params,
+                        _sel_silhouette())
+        if top:
+            lo, set_lo = _at_tab('bottom', self.tab_bottom, -tab['overlap'])
+        else:
+            lo, set_lo = _at_tab('bottom', self.tab_bottom)
+        params.update(lo)
+        sel = _sel_silhouette()
+        if top and self.lay is not None and not b.dry:
+            sk = self.lay['sketch']
+            pts = _tab_points(a, tab['width'] / 10, tab['count'])
+            centres = [sk.sketchPoints.add(adsk.core.Point3D.create(q.x, q.y, 0))
+                       for q in pts[2::5]]
+            params.update(group_tabs='true', tabShape="'rectangular'",
+                          tabWidth='%gmm' % tab['width'],
+                          tabHeight='%gmm' % (tab['band'] + tab['overlap']),
+                          tabPositioning="'distance'", tabDistance='10000mm')
+            sel = _both(sel, _sel_faces('tabPositions', centres))
+        return b.op(setup, 'contour2d', (ROUGH_6MM, None), 'Outline (6 mm)', params,
+                    _both(sel, set_lo))
+
+    def outline_corners(self):
+        """Snip-off tabs: the inside corners of the outline tighter than the 6 mm end mill, if it has any (_outline_corner_radius), cut by the 3.175 mm end mill's contour by rest machining from the 6 mm one's width and 0.5 mm, retracting between corners.
+        They run before the deburrs: run after them, the deburr chamfered those corners while they still had the 6 mm end mill's radius, not the design's.
+        The top setup's goes down to the tab band, where its 6 mm outline cut has opened the slot by then (and no deeper than the 3.175 mm end mill's flute reaches, 0.5 mm short of it); the bottom setup's, after the through cut, cuts the rest, 0.5 mm into what the top cut."""
+        a, b, setup, plan = self.a, self.b, self.setup, self.plan
+        r = _outline_corner_radius(a)
+        if r is None or r >= END_ENDMILLS[1][1] / 2 - 1e-6:
+            # no inside corner tighter than the 6 mm end mill, which cuts them all (the lab's rule: no 3.175 mm end mill where the 6 mm one fits; on the portaPLUTO midplate the corners are R3.2)
+            return None
+        reach = END_ENDMILLS[0][2] - 0.5
+        stock_z = self.thickness + plan['margin_top'] + plan['margin_bottom']
+        top_depth = min(reach, plan['margin_top'] + a['ztop'] - self.band_top)
+        rest = stock_z - top_depth + 0.5
+        depth = top_depth if self.top else min(reach, rest)
+        if not self.top and rest > reach + 1e-6:
+            self.warnings.append(
+                'the outline\'s inside corners tighter than the 6 mm end mill are left '
+                'uncut over %.2f mm of the stock\'s height, between what the top and '
+                'bottom setups\' "Outline corners" reach' % (rest - reach))
+        if depth <= 0:
+            return None
+        params = dict(CONTOUR, doMultipleDepths='true', useRestMachining='true',
+                      restMaterialCutterDiameter='%gmm' % (END_ENDMILLS[1][1] + 0.5),
+                      keepToolDown='false',
+                      topHeight_mode="'from stock top'", topHeight_offset='0mm',
+                      bottomHeight_mode="'from stock top'", bottomHeight_offset='%gmm' % -depth)
+        return b.op(setup, 'contour2d', (ENDMILL, 'rough'), 'Outline corners', params,
+                    _sel_silhouette(), barrier=True)
+
+    def _to_band(self, which):
+        """A top or bottom height at the tab band's top, from the stock's top:
+        snip-off tabs have no modelled tabs (build)."""
+        d = self.plan['margin_top'] + self.a['ztop'] - self.band_top
+        return {which + 'Height_mode': "'from stock top'", which + 'Height_offset': '%.4fmm' % -d}
+
+    def outline_through(self):
+        """Snip-off tabs (build's plan "snip"): the top setup's last
+        operation, the 6 mm end mill's outline cut on from the tab band through
+        the stock, THROUGH_BREAK past its bottom face, leaving Fusion's tabs
+        SNIP_TAB_HEIGHT tall (at most the stock left below the part), so
+        that the bottom setup's facing takes their stubs off with it. Fusion places the tabs, at its default spacing (8 tool
+        diameters), and the tabs are not modelled: they are below the part, so
+        no cut of the part's goes near them. The operator snips the tabs, and
+        the bottom setup holds the part by itself (_vise_matrices_x). It runs
+        last, so that the part stays held by the stock's whole bottom half
+        through the top setup's cuts."""
+        b, setup, plan, tab = self.b, self.setup, self.plan, self.tab
+        params = dict(CONTOUR, doMultipleDepths='true', maximumStepdown='%gmm' % OUTLINE_STEPDOWN_6MM,
+                      doRamp='true',  # along the contour, at the ramp angle (a contour has no ramp type)
+                      bottomHeight_mode="'from stock bottom'",
+                      bottomHeight_offset='%gmm' % -THROUGH_BREAK,
+                      group_tabs='true', tabShape="'rectangular'",
+                      tabWidth='%gmm' % plan['snip_tab_width'],
+                      # from the cut's bottom, SNIP_TAB_HEIGHT of the stock's
+                      # bottom, at most the stock below the part
+                      tabHeight='%gmm' % round(min(SNIP_TAB_HEIGHT, plan['margin_bottom'])
+                                               + THROUGH_BREAK, 3))
+        params.update(self._to_band('top'))
+        return b.op(setup, 'contour2d', (ROUGH_6MM, None), 'Outline through (6 mm)', params,
+                    _sel_silhouette(), barrier=True)
+
     def _tab_cut(self):
         """The tab cut, last and in its own NC program."""
         a, b, setup, ops = self.a, self.b, self.setup, self.ops
         top, lay, m, tab = self.top, self.lay, self.m, self.tab
         # the last setup: the tab cut, last and in its own NC program; from the
         # bottom with two sides, from the top with one
-        if self.plan['outline'] and top == (self.plan['sides'] == 1):
+        if self.plan['outline'] and top == (self.plan['sides'] == 1) and \
+                self.plan.get('rough') != '6':
             params = dict(CONTOUR, doMultipleDepths='true', maximumStepdown='0.2mm')
             if top:
                 params.update(_top_below_part_top(a['ztop'] - self.band_top, m))
@@ -6516,9 +7459,46 @@ class _Side:
             lo, set_lo = _at_tab('bottom', self.tab_bottom if top else self.tab_top,
                                  -tab['overlap'])
             params.update(hi, **lo)
+            # the end mill is as wide as the outline cut's slot it goes down to
+            # each tab in: at rapid it would rub the slot's walls, which Fusion's
+            # simulation flags as a rapid move into stock (as for the tab entry
+            # holes), so it feeds down from above the stock
+            params.update(feedHeight_mode="'from stock top'", feedHeight_offset='1mm')
             ops['tabs'].append(b.op(setup, 'contour2d', (ENDMILL, 'rough'), 'Cut tabs', params,
                                     _both(_sel_layout_chains(lay['tabs'] if lay else [], top),
                                           set_hi, set_lo)))
+
+    def open_finish(self, multi, suffix):
+        """The finishing pass of each floor open to the side that the 6 mm end mill roughed, over the floor's level region: the region reaches past the open side, so the pass runs past that edge as the rough pass did.
+        Inside the floor's own outline it would leave the floor's allowance in the corners where the walls meet the open side.
+        Returns the floors' tempIds."""
+        done, seen = set(), []
+        for f in self.pockets:
+            reg = next((r for r in self.levels if r['fit'] and f['face'].tempId in r['floors']),
+                       None)
+            if reg is None or not f['side_open']:
+                continue
+            done.add(f['face'].tempId)
+            if any(reg is r for r in seen):
+                continue  # one pass for the floors that share a region
+            seen.append(reg)
+            params = dict(POCKET, doMultipleDepths=multi, **self.top_at(-self.allow))
+            params.update(self.at('bottom', f['face']))
+            self.ops['main'].append(self.b.op(
+                self.setup, 'pocket2d', (ENDMILL, 'finish'),
+                'Open pockets %g mm%s' % (round(f['depth'], 3), suffix), params,
+                _both(_sel_regions([reg]), _sel_faces('predrillPositions', [reg['open_point']]))))
+        return done
+
+    def cleared_above(self, u, t=0.0):
+        """How deep (mm) the 6 mm end mill's regions are cut over pocket unit u (see _passes), a floor it leaves to the 3.175 mm end mill, when that is below `t`: the rough pass starts there.
+        None with none."""
+        face = u[0] if u[0] is not None else u[1]['face']
+        p = face.pointOnFace
+        cuts = [r['cut6'] for r in self.levels
+                if r['fit'] and r['cut6'] is not None and t + 1e-6 < r['cut6'] < u[2] - 1e-6
+                and _within(r['rings'], p.x, p.y)]
+        return float(max(cuts)) if cuts else None
 
     def top_at(self, depth):
         """The top height of an operation starting `depth` mm below the part's
@@ -6602,7 +7582,8 @@ class _Side:
         b, setup, warnings = self.b, self.setup, self.warnings
         lay, thickness = self.lay, self.thickness
         out = []
-        if self.top and self.plan['outline'] and (lay is None or len(lay['corner']) > 1):
+        if self.top and self.plan['outline'] and (lay is None or len(lay['corner']) > 1) and \
+                self.plan.get('rough') != '6':
             depth = self.a['ztop'] - self.chain_bot
             params = dict(DRILL, holeMode="'selection-points'", breakThroughDepth='0mm',
                           drillTipThroughBottom='true')
@@ -6619,14 +7600,25 @@ class _Side:
             out.append(b.op(setup, 'drill', self.drill_for(self.band_top - self.chain_bot),
                             'Tab entry holes', params, _both(entries, set_hi, set_lo)))
         out += self.entry_drills(self.pocket_bands[0])
-        # window entries, through the part, where the window contours enter
-        pts = [e['point'] for e in (self.window_entry(w) for w in self.windows) if e is not None]
+        # window entries, through the part, where the window contours enter; none for a window the 6 mm end mill cuts, by a helix
+        pts = [e['point'] for e in (self.window_entry(w) for w in self.windows
+                                    if not self.window_by_6mm(w)) if e is not None]
+        # a window deeper than the drill reaches is drilled and pocketed in
+        # stages, as the outline's entry is (_stage_plan): the first stage here,
+        # the rest with the window's rough pocket (window_stages)
+        self.window_stages = []
         if pts or (lay is None and self.windows):
-            params = dict(DRILL, holeMode="'selection-points'", breakThroughDepth='0mm',
-                          drillTipThroughBottom='true', **self.top_at(0))
-            params.update(self.through_part('bottom'))
-            out.append(b.op(setup, 'drill', self.drill_for(thickness + 0.5), 'Window entry holes',
-                            params, self.points(pts)))
+            depth = self.window_depth
+            seq, _ = _stage_plan(0, depth, depth, self.reach)
+            if len(seq) > 2 or depth < thickness + 0.5 - 1e-6:
+                self.window_stages = seq[1:]
+                out.append(self.window_drill(*seq[0][1:]))
+            else:
+                params = dict(DRILL, holeMode="'selection-points'", breakThroughDepth='0mm',
+                              drillTipThroughBottom='true', **self.top_at(0))
+                params.update(self.through_part('bottom'))
+                out.append(b.op(setup, 'drill', self.drill_for(thickness + 0.5),
+                                'Window entry holes', params, self.points(pts)))
         # pre-drill every bore: T1 for those the 3.175 end mill bores, and for those
         # a small end mill bores, the widest drill that fits the hole, so that no
         # end mill enters solid copper (rule TH4)
@@ -6671,8 +7663,42 @@ class _Side:
                                  _sel_faces('holeFaces', [h['face'] for h in hs])))
         return out
 
+    def split_windows(self):
+        """Whether the windows are milled half from each side: with a bottom
+        setup, when T1 cannot drill a window's entry through the part, and every
+        window starts at the part's face, under no shelf, and is pocketed from its
+        entry hole."""
+        a, lay = self.a, self.lay
+        if self.plan['sides'] < 2 or not a['windows'] or not lay or \
+                self.thickness + 0.5 <= self.reach + 1e-6:
+            return False
+        for i, w in enumerate(a['windows']):
+            e = lay['window_entries'][i]
+            if e is None or not e['pocket'] or w['under']['top'] > 1e-6:
+                return False
+        return True
+
+    def window_sel(self, w, param='pockets'):
+        """The selection of window w's loop, with the tool inside it."""
+        if not self.lay:
+            return None
+        return _sel_regions([self.lay['window_sketches'][self.a['windows'].index(w)]], param)
+
     def window_entry(self, w):
         return self.lay['window_entries'][self.a['windows'].index(w)] if self.lay else None
+
+    def window_drill(self, s, e):
+        """A stage of the window entry holes, from `s` to `e` mm below the part's
+        face; the last stage goes through the part."""
+        pts = [x['point'] for x in (self.window_entry(w) for w in self.windows
+                                    if not self.window_by_6mm(w)) if x is not None]
+        params = dict(DRILL, holeMode="'selection-points'", breakThroughDepth='0mm',
+                      drillTipThroughBottom='true', **self.top_at(s))
+        params.update(self.through_part('bottom') if e >= self.thickness + 0.5 - 1e-6
+                      else _bottom_below_part_top(e, self.m))
+        return self.b.op(self.setup, 'drill', DRILL_3175,
+                         'Window entry holes %g to %g mm' % (round(s, 2), round(e, 2)),
+                         params, self.points(pts))
 
     def face_op(self, which, multi, suffix, leave):
         params = dict(POCKET, doMultipleDepths=multi, bottomHeight_mode="'from contour'",
@@ -6692,8 +7718,15 @@ class _Side:
             sel = _sel_pocket_outline(self.patch)
         else:
             sel = _sel_pocket([f['face'] for f in self.facing])
-        op = self.b.op(self.setup, 'pocket2d', (ENDMILL, which), 'Face' + suffix, params,
-                       _both(sel, _sel_faces('predrillPositions', self.entry)), barrier=True)
+        if which == 'rough' and self.plan.get('rough') == '6':
+            # the 6 mm end mill's, by its load rule, entering by a helix
+            op = self.b.op(self.setup, 'adaptive2d', (ROUGH_6MM, None), 'Face',
+                           dict(params, **_adaptive(self.m), rampType="'helix'"), sel,
+                           barrier=True)
+        else:
+            op = self.b.op(self.setup, 'pocket2d', (ENDMILL, which), 'Face' + suffix, params,
+                           _both(sel, _sel_faces('predrillPositions', self.entry)),
+                           barrier=True)
         self.high[0] = leave  # the face is now the stock's highest point
         return op
 
@@ -6701,27 +7734,41 @@ class _Side:
         """The cut that frees the part's ends, when the vise holds it by its
         sides: through the whole stock from its top, starting and ending in the
         air past the stock's sides (see _end_chains), first of all, so that the
-        facing enters at the end of the part through its groove."""
-        params = dict(CONTOUR, doMultipleDepths=multi, topHeight_mode="'from stock top'",
-                      topHeight_offset='0mm', bottomHeight_mode="'from stock bottom'",
-                      bottomHeight_offset='%gmm' % -END_BREAK)
-        side = self.plan.get('end_stock')
-        if which == 'rough' and side:
-            # side-milled: full-depth passes SIDE_STEPOVER apart, outermost
-            # first, so that the whole flute cuts, not only its tip
-            params.update(doMultipleDepths='false', doMultipleFinishingPasses='true',
-                          numberOfFinishingStepovers=str(max(1, math.ceil(side / SIDE_STEPOVER - 1e-6))),
-                          finishingStepover='%gmm' % SIDE_STEPOVER)
-        ends = _sel_layout_chains(self.lay['ends'] if self.lay else [], True)
+        facing enters at the end of the part through its groove. The rough cut
+        is one operation, "Ends side-milled", for the ends it side-mills (each
+        chain's "side"), then another for those it slots; the finishing pass is
+        one operation."""
+        chains = self.lay['ends'] if self.lay else []
+        groups = {}
+        for ch in chains:
+            groups.setdefault(ch['side'] if which == 'rough' else None, []).append(ch)
+        if not groups:  # the dry run, which needs only the tool
+            groups = {self.plan.get('end_stock') if which == 'rough' else None: []}
         desc = _end_tool(self.plan)[0]
-        if desc != ENDMILL:
-            params['nullPass'] = 'true'
         # the 3.175 end mill roughs and finishes as two tools (T2, T3); the
         # 6 mm one finishes by repeating its last pass (nullPass, Fusion's
         # "Repeat Finishing Pass") in the same operation
         key = (ENDMILL, which) if desc == ENDMILL else (desc, None)
-        return self.b.op(self.setup, 'contour2d', key, 'Ends' + suffix, params,
-                         ends, barrier=True)
+        out = []
+        # side-milled first: a single-depth contour right after a multi-depth
+        # one on the same tool reads as a finishing pass on the roughing end
+        # mill (check_cam rule N6)
+        for side, chs in sorted(groups.items(), key=lambda kv: kv[0] is None):
+            params = dict(CONTOUR, doMultipleDepths=multi, topHeight_mode="'from stock top'",
+                          topHeight_offset='0mm', bottomHeight_mode="'from stock bottom'",
+                          bottomHeight_offset='%gmm' % -END_BREAK)
+            if side is not None:
+                # side-milled: full-depth passes SIDE_STEPOVER apart, outermost
+                # first, so that the whole flute cuts, not only its tip
+                params.update(doMultipleDepths='false', doMultipleFinishingPasses='true',
+                              numberOfFinishingStepovers=str(max(1, math.ceil(side / SIDE_STEPOVER - 1e-6))),
+                              finishingStepover='%gmm' % SIDE_STEPOVER)
+            if desc != ENDMILL:
+                params['nullPass'] = 'true'
+            name = 'Ends side-milled' if side is not None and len(groups) > 1 else 'Ends'
+            out.append(self.b.op(self.setup, 'contour2d', key, name + suffix, params,
+                                 _sel_layout_chains(chs, True), barrier=True))
+        return out
 
     def staged_bore(self, hs, which, tool, params, bottom_offset, name):
         """A bore op for the holes `hs`; a rough bore deeper than the drill
@@ -6871,11 +7918,771 @@ def _side_ops(b, setup, a, side, plan, warnings):
     s._entries()
     s._plan_cuts()
     s._passes()
+    s._slope_ops()
     s._small_tool_ops()
     s._finish_ops()
     s._chamfer_ops()
     s._tab_cut()
+    if plan.get('rough') == '6':
+        _rough_with_6mm(b, s.ops, s)
+    if not b.dry:
+        # never drill into a surface that is not flat, nor drill more than the
+        # hole needs: a drill whose holes all open in one full circle on a
+        # level face keeps its place, since their openings stay flat; one with a
+        # hole opening on a step, as on a pocket's edge, goes before the
+        # 3.175 mm end mill's passes cut round it: just after the 6 mm end
+        # mill's block, so that the collet is changed once, from 6 mm to
+        # 3.175 mm, for both the drill and the 3.175 mm end mill (with no 6 mm
+        # block, just after the face). All of a drill's holes go together, to
+        # save its tool change. On the portaPLUTO midplate an M3 hole sat on a
+        # 2 mm pocket's edge, half on the face and half on the pocket floor,
+        # and was drilled after the 3.175 mm rest pass, on the step
+        main = s.ops['main']
+        face_z = a['ztop'] if s.top else a['zbot']
+        for q in [q for q in main if getattr(q, 'on_face', False)]:
+            uneven = [h for h in q.holes if _uneven_opening(h, s.top)]
+            if not uneven:
+                continue
+            if any(abs(_rim_top(h, s.top) - face_z) > 1e-3 for h in uneven):
+                warnings.append('%s: a hole opens on a step below the part face, so its '
+                                'drill may enter on the step; check it' % q.name)
+                continue
+            if not any(o.name == 'Face' or (_manual(o.tool_key) and getattr(o, 'early', False))
+                       for o in main):
+                continue
+            main.remove(q)
+            face = next((i for i, o in enumerate(main) if o.name == 'Face'), None)
+            six = [i for i, o in enumerate(main) if _manual(o.tool_key) and
+                   getattr(o, 'early', False)]
+            q.early = True
+            main.insert(max(six + [face if face is not None else -1]) + 1, q)
+    if plan.get('snip') and not b.dry:
+        corners = s.outline_corners()
+        main = s.ops['main']
+        if corners is not None:
+            # before the deburrs, so that they chamfer the corners at the
+            # design's radius, not the 6 mm end mill's
+            at = next((i for i, q in enumerate(main) if q.name.startswith('Deburr')), len(main))
+            main.insert(at, corners)
+        if s.top:
+            main.append(s.outline_through())
+    if not plan.get('finish', True) and not b.dry:
+        # build's "finish": false: no finishing passes, which T3 makes; the rough
+        # passes then cut to size (build sets the allowances to 0)
+        s.ops['main'] = [p for p in s.ops['main'] if p.tool_key != (ENDMILL, 'finish')]
     return s.ops
+
+
+# how far the bottom setup's cut of a window milled from both sides runs into
+# the top setup's (mm)
+WINDOW_OVERLAP = 0.5
+# how far past its middle each setup drills a through hole drilled from both sides, at full width (mm)
+HOLE_OVERLAP = 0.1
+
+# ---------------------------------------------------- roughing with the 6 mm end mill
+# build's "rough": 6 (conventions.md, "Roughing with the 6 mm end mill").
+
+ROUGH_6MM = END_ENDMILLS[1][0]  # Spiral O Metal 6*17mm DLC
+D6 = END_ENDMILLS[1][1]
+# how far the snip-off tabs' outline cut goes past the stock's bottom (mm), so
+# that it cuts through however the stock sits
+THROUGH_BREAK = 0.5
+# the snip-off tabs' width along the outline (mm): narrower than modelled tabs (5 mm), which a tab cut has to reach, since these are snipped by hand
+SNIP_TAB_WIDTH = 3.0
+# and their height (mm), up from the stock's bottom; the bottom setup's facing takes them off with the stock below the part
+SNIP_TAB_HEIGHT = 1.0
+# The load rule: the stepover times the depth of each level is at most ADAPTIVE_AREA_6MM (mm^2), the stepover stays between MIN_LOAD_6MM and MAX_LOAD_6MM (half the end mill's width), and a cut goes down in as few levels as that allows, each at most ADAPTIVE_STEPDOWN_6MM deep.
+ADAPTIVE_AREA_6MM = 1.8
+MIN_LOAD_6MM = 0.2
+MAX_LOAD_6MM = 3.0
+ADAPTIVE_STEPDOWN_6MM = ADAPTIVE_AREA_6MM / MIN_LOAD_6MM
+# the slopes' rough clearing: a tenth of the end mill's width, 3 mm deep at most, with Fusion's fine stepdowns 1 mm apart; its tolerance is the stock model's accuracy, and at Fusion's 0.1 mm re-entries rapid into the floor
+SLOPE_ROUGH_6MM = {'tolerance': '0.05mm', 'optimalLoad': '0.6mm', 'maximumStepdown': '3mm',
+                   'fineStepdown': '1mm'}
+# the outline contours (outline_6mm, outline_through): twice the preset's 0.3 mm, since a contour ramps a whole lap down to each depth and then cuts a lap there
+OUTLINE_STEPDOWN_6MM = 0.6
+# The 6 mm end mill enters by a helix, of Fusion's own diameter where there is room, and down to HELIX_MIN_6MM (mm) across in a narrower region; a region needs the end mill's radius and ROOM_6MM - D6 / 2 of room for it (cm).
+ROOM_6MM = (D6 / 2 + 1.5) / 10
+HELIX_MIN_6MM = 1.5
+# how far past the part's edge a region reaches into the space beside the part (mm): the end mill's width and 0.2 mm, so that its centre has a way down there
+SLOT_REACH_6MM = D6 + 0.2
+# The 3.175 mm end mill's rest passes after it.
+# Fusion's rest machining goes by an earlier tool's width, not by the stock: on floors from a tool 1.5 mm wider than the 6 mm end mill, whose adaptive clearing leaves out passages it would only just fit; in through openings from one 0.5 mm wider, retracting between the corners, since from the wider tool it recuts the whole wall.
+REST_6MM = D6 + 1.5
+REST_THROUGH_6MM = D6 + 0.5
+ADAPTIVE_LOAD_3MM = 0.3
+ADAPTIVE_STEPDOWN_3MM = 6
+
+
+def _levels_6mm(span, step=None):
+    """(stepdown, load), in mm, for the 6 mm end mill's adaptive clearing of a cut `span` mm deep from the pass's top height: the fewest equal levels no deeper than ADAPTIVE_STEPDOWN_6MM, at a load of ADAPTIVE_AREA_6MM over the depth the end mill is engaged at each level (the level, or `step` when that is less: a floor whose walls are lower than the span), from MIN_LOAD_6MM to MAX_LOAD_6MM.
+    The stepdown has 5 um added, so that Fusion makes no sliver of a last level."""
+    if span <= 0:
+        return ADAPTIVE_STEPDOWN_6MM, MAX_LOAD_6MM
+    n = max(1, math.ceil(span / ADAPTIVE_STEPDOWN_6MM - 1e-9))
+    level = span / n
+    ap = min(level, step) if step else level
+    load = max(MIN_LOAD_6MM, min(MAX_LOAD_6MM, ADAPTIVE_AREA_6MM / ap))
+    return round(level + 0.005, 3), round(load, 3)
+
+
+def _adaptive(span, deep=None):
+    """The 2D adaptive clearing's parameters for a pass `span` mm from its top to its bottom, of which the lowest `deep` mm are copper (_levels_6mm).
+    Fusion's defaults are changed twice: a minimum cutting radius of a tenth of the tool leaves a thin wall standing in a corner barely wider than the tool, and its open-pocket detection takes an edge for open and comes in over it at rapid."""
+    sd, load = _levels_6mm(span, deep)
+    return {'tolerance': '%gmm' % POCKET_TOL, 'doMultipleDepths': 'true',
+            'optimalLoad': '%gmm' % load, 'maximumStepdown': '%gmm' % sd,
+            'minimumCuttingRadius': '0mm', 'pockets_detectOpenPockets': 'false'}
+
+
+# The level regions.
+# Fusion's 2D adaptive clearing knows nothing of the stock the operations before it left, so each pass is given the region it has to cut and the height the copper there starts at.
+# One rule makes them all: at each depth the part has a floor at, the region is where the part is empty from its face down to that depth, and the pass cuts it from the depth the regions above it have been cut to.
+# A shelf round a deeper pocket, a boss standing on a floor, a window under a pocket and a pocket open to the side need no rule of their own.
+
+def _flat_copy(body, z):
+    """Temporary body `body`, moved from height z to z = 0."""
+    m = adsk.core.Matrix3D.create()
+    m.translation = adsk.core.Vector3D.create(0, 0, -z)
+    adsk.fusion.TemporaryBRepManager.get().transform(body, m)
+    return body
+
+
+def _sections(body, lo, hi):
+    """Where the part has copper anywhere between heights lo and hi (cm), seen along Z: the union of its sections just inside lo and hi, just above and below each level face between them, and halfway between those heights, as a temporary body of flat faces at z = 0.
+    A part with level floors changes its section only at those heights.
+    None where there is none, or where Fusion cannot make the union."""
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    zs = sorted({round(f.pointOnFace.z, 6) for f in body.faces
+                 if isinstance(f.geometry, adsk.core.Plane) and abs(_normal(f).z) > 0.99})
+    pts = sorted({lo + 1e-4, hi - 1e-4} |
+                 {z + d for z in zs for d in (-1e-4, 1e-4) if lo + 1e-4 < z + d < hi - 1e-4})
+    union = None
+    # (never at a level face's own height, where the section is that face too)
+    for z in pts + [(p + q) / 2 for p, q in zip(pts, pts[1:]) if q - p > 1e-3]:
+        w = tb.planeIntersection(body, adsk.core.Plane.create(
+            adsk.core.Point3D.create(0, 0, z), adsk.core.Vector3D.create(0, 0, 1)))
+        try:
+            f = tb.createFaceFromPlanarWires([w]) if w is not None else None
+        except RuntimeError:  # a section Fusion cannot cover: the next height has it
+            f = None
+        if f is None:
+            continue
+        _flat_copy(f, z)
+        if union is None:
+            union = f
+        elif not tb.booleanOperation(union, f, adsk.fusion.BooleanTypes.UnionBooleanType):
+            return None
+    return union
+
+
+def _loop_face(loop, grow=0.0):
+    """The area inside a loop of edges, moved out by `grow` cm with round corners, as a temporary flat face body at z = 0; None where Fusion cannot make it."""
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    try:
+        wire, _ = tb.createWireFromCurves([ce.edge.geometry for ce in loop.coEdges])
+    except RuntimeError:
+        return None
+    if wire is None:
+        return None
+    _flat_copy(wire, loop.boundingBox.minPoint.z)
+    base = tb.createFaceFromPlanarWires([wire])
+    if grow <= 0 or base is None:
+        return base
+    best = None
+    for sgn in (1, -1):  # the wire's sense decides which way is out
+        try:
+            ow = wire.wires.item(0).offsetPlanarWire(
+                adsk.core.Vector3D.create(0, 0, 1), sgn * grow,
+                adsk.fusion.OffsetCornerTypes.CircularOffsetCornerType)
+            g = tb.createFaceFromPlanarWires([ow]) if ow is not None else None
+        except RuntimeError:
+            g = None
+        if g is not None and (best is None or g.area > best.area):
+            best = g
+    return best if best is not None and best.area > base.area else None
+
+
+def _face_holds(face, p):
+    """Whether a planar face at z = 0 holds point p's (x, y)."""
+    q = adsk.core.Point3D.create(p.x, p.y, 0)
+    ok, prm = face.evaluator.getParameterAtPoint(q)
+    return bool(ok and face.evaluator.isParameterOnFace(prm))
+
+
+def _on_any(body, x, y):
+    """Whether one of a flat temporary body's faces holds (x, y)."""
+    p = adsk.core.Point3D.create(x, y, 0)
+    return body is not None and any(_face_holds(f, p) for f in body.faces)
+
+
+def _dense_ring(loop):
+    """A loop as an XY polygon (cm), its curves sampled every 0.2 mm."""
+    ring = []
+    for pc in _loop_pieces(loop):
+        n = 1 if isinstance(pc['edge'].geometry, adsk.core.Line3D) else \
+            max(8, int(pc['len'] / 0.02))
+        ring += [(p.x, p.y) for p in (_point_on(pc, pc['len'] * k / n) for k in range(n))]
+    return ring
+
+
+def _face_rings(face):
+    """(outer ring, [inner rings]) of a flat face (_dense_ring)."""
+    outer, inner = None, []
+    for lp in face.loops:
+        if lp.isOuter:
+            outer = _dense_ring(lp)
+        else:
+            inner.append(_dense_ring(lp))
+    return outer, inner
+
+
+def _region_room(rings, edges):
+    """The point of a region (its rings, and their _Edges) farthest from its edges: (that distance, x, y), in cm."""
+    full = (rings[0], rings[1], None)
+    xs, ys = [q[0] for q in rings[0]], [q[1] for q in rings[0]]
+    x0, y0, w, h = min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
+    reach = max(w, h)
+    n = 36
+
+    def room(x, y):
+        return edges.near(x, y, reach) if _in_profile(full, x, y) else -1.0
+    best = max((room(x0 + w * i / n, y0 + h * j / n), x0 + w * i / n, y0 + h * j / n)
+               for i in range(n + 1) for j in range(n + 1))
+    for i in range(-4, 5):
+        for j in range(-4, 5):
+            x, y = best[1] + w / n * i / 4, best[2] + h / n * j / 4
+            c = room(x, y)
+            if c > best[0]:
+                best = (c, x, y)
+    return best
+
+
+class _Edges:
+    """A region's edges (its rings, cm), indexed on a grid for distance queries."""
+
+    def __init__(self, rings, cell=0.25, chains=()):
+        self.cell, self.cells = cell, {}
+        # a ring closes on itself; a chain is an open polyline
+        spans = [zip(r, r[1:] + r[:1]) for r in ([rings[0]] + list(rings[1]) if rings else [])]
+        for span in spans + [zip(c, c[1:]) for c in chains]:
+            for (x0, y0), (x1, y1) in span:
+                for i in range(int(math.floor(min(x0, x1) / cell)),
+                               int(math.floor(max(x0, x1) / cell)) + 1):
+                    for j in range(int(math.floor(min(y0, y1) / cell)),
+                                   int(math.floor(max(y0, y1) / cell)) + 1):
+                        self.cells.setdefault((i, j), []).append((x0, y0, x1, y1))
+
+    def near(self, x, y, reach):
+        """The distance from (x, y) to the nearest edge, or `reach` with none that near."""
+        return self.closest(x, y, reach)[0]
+
+    def closest(self, x, y, reach):
+        """(distance, x, y) of the edges' point nearest (x, y) within `reach`; (reach, None, None) with none that near."""
+        c, best, at = self.cell, reach, (None, None)
+        for i in range(int(math.floor((x - reach) / c)), int(math.floor((x + reach) / c)) + 1):
+            for j in range(int(math.floor((y - reach) / c)), int(math.floor((y + reach) / c)) + 1):
+                for x0, y0, x1, y1 in self.cells.get((i, j), ()):
+                    dx, dy = x1 - x0, y1 - y0
+                    n2 = dx * dx + dy * dy
+                    u = 0.0 if n2 == 0 else max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / n2))
+                    d = math.hypot(x - x0 - u * dx, y - y0 - u * dy)
+                    if d < best:
+                        best, at = d, (x0 + u * dx, y0 + u * dy)
+        return (best,) + at
+
+
+def _cut_whole(face, members, copper, edges, r, cusp=CORNER_CUSP, across=False):
+    """Whether an end mill of radius r (cm) cuts a region whole: at every point of its walls, 0.5 mm apart, the end mill touching the wall there stands clear of the region's other edges, to within `cusp` mm.
+    An inside corner tighter than the end mill fails, and so does a strip narrower than it.
+    With `across`, only a gap between two walls fails, not a corner: an edge across the end mill from the wall it touches, within 60 degrees of straight across, or the end mill's centre in the copper.
+    Only the walls of the empty pieces the region was grown from (`members`, flat faces) count, with copper (a flat body) behind them: in the space beside the part, where the region ends or runs along the part's outline, nothing is left to cut."""
+    e = 0.002  # cm
+    for lp in face.loops:
+        for pc in _loop_pieces(lp):
+            d = min(1e-3, pc['len'] / 4)
+
+            def normal(s):  # the point at s, and the direction left of the piece there
+                p, q = _point_on(pc, max(0.0, s - d)), _point_on(pc, min(pc['len'], s + d))
+                n = math.hypot(q.x - p.x, q.y - p.y) or 1.0
+                m = _point_on(pc, s)
+                return m.x, m.y, -(q.y - p.y) / n, (q.x - p.x) / n
+            x, y, nx, ny = normal(pc['len'] / 2)
+            # the side the region lies on; a wall has one of the pieces on that side and copper on the other
+            sgn = 1 if _face_holds(face, adsk.core.Point3D.create(x + nx * e, y + ny * e, 0)) else -1
+            q = adsk.core.Point3D.create(x + sgn * nx * e, y + sgn * ny * e, 0)
+            if not (any(_face_holds(m, q) for m in members) and
+                    _on_any(copper, x - sgn * nx * e, y - sgn * ny * e)):
+                continue
+            n = max(1, int(pc['len'] / 0.05))
+            for k in range(n + 1):
+                x, y, nx, ny = normal(pc['len'] * k / n)
+                cx, cy = x + sgn * nx * r, y + sgn * ny * r
+                dist, qx, qy = edges.closest(cx, cy, r)
+                if dist < r - cusp / 10 and (not across or (
+                        (qx - cx) * sgn * nx + (qy - cy) * sgn * ny > 0.5 * dist)):
+                    return False
+                if across and _on_any(copper, cx, cy):
+                    return False  # its centre is past the wall on the gap's far side
+    return True
+
+
+def _free_reach(plan, side, depth, a):
+    """How far (mm) past the part's outline the space beside the part is empty when this setup's passes cut down to `depth` mm below its face: the slot the outline cut has left by then, as wide as the 6 mm end mill, down to the tab band; all round a part cut free (the bottom setup with snip-off tabs) and beside stock of the part's own size; the end cut's groove beside a part held by its sides.
+    The regions reach that far, and 0.2 mm, past the part's edge, so that the end mill runs past an open side and comes in from there. 0 where copper stands beside the part."""
+    if not plan['outline']:
+        return (_end_tool(plan)[1] if plan.get('ends') else D6) + 0.2
+    if plan.get('snip') and side == 'bottom':
+        return SLOT_REACH_6MM
+    tab = plan['tab']
+    band = (a['ztop'] - (tab['z'] + tab['band'] / 2) if side == 'top'
+            else tab['z'] - tab['band'] / 2 - a['zbot'])
+    return SLOT_REACH_6MM if depth <= band + 1e-6 else 0.0
+
+
+def _tool_limit(tool, plan, side):
+    """How deep below the part's face an end mill (a row of END_ENDMILLS) cuts in this setup: its flute, less 0.5 mm, from the stock's top."""
+    return tool[2] - 0.5 - (plan['margin_top'] if side == 'top' else plan['margin_bottom'])
+
+
+def _through_cut(tool, a, plan, side):
+    """How deep (mm below this setup's face) an end mill cuts the openings through the part in this setup, or None where it cuts none: from the top, THROUGH_BREAK past the part's far face where its flute reaches that far; else as deep as it reaches, and the bottom setup cuts the rest, WINDOW_OVERLAP into the top's cut."""
+    thickness = a['ztop'] - a['zbot']
+    full = thickness + THROUGH_BREAK
+    top = min(full, _tool_limit(tool, plan, 'top'))
+    if side == 'top':
+        return top if top > 0 else None
+    if plan['sides'] < 2 or top >= full - 1e-6:
+        return None
+    return min(thickness - top + WINDOW_OVERLAP, _tool_limit(tool, plan, 'bottom'))
+
+
+def _is_hole(face, holes):
+    """Whether a flat face lies within the disk of one of the part's round holes, which the drills and bores cut: the whole disk, or the piece of it where a hole breaks into a pocket or a wall."""
+    ring = _face_rings(face)[0]
+    return bool(ring) and any(
+        all(math.hypot(x * 10 - h['x'], y * 10 - h['y']) < h['dia'] / 2 + 2e-3 for x, y in ring)
+        for h in holes)
+
+
+def _side_way_in(rings, edges, outline, free_windows, reach):
+    """Where the 6 mm end mill comes down beside the part for a region (its rings, and their _Edges): a point of the region outside the part's outline (`outline`, a loop), half the reach (cm) out from the middle of the longest stretch of the outline with room for the end mill there, or the most open point of a window the top setup has cut through (`free_windows`, loops); (x, y) in cm, or None."""
+    need = D6 / 20 + 0.005
+    full = (rings[0], rings[1], None)
+    oring = _loop_ring(outline)
+
+    def fits(x, y):
+        return edges.near(x, y, need) >= need and _in_profile(full, x, y)
+    runs, run = [], []
+    for pc in _loop_pieces(outline):
+        n = max(1, int(pc['len'] / 0.1))
+        for k in range(n):
+            s = pc['len'] * (k + 0.5) / n
+            d = min(1e-3, pc['len'] / 4)
+            p, q, m = _point_on(pc, s - d), _point_on(pc, s + d), _point_on(pc, s)
+            ln = math.hypot(q.x - p.x, q.y - p.y) or 1.0
+            nx, ny = (q.y - p.y) / ln, -(q.x - p.x) / ln
+            if _inside(oring, m.x + nx * 0.005, m.y + ny * 0.005):
+                nx, ny = -nx, -ny
+            c = (m.x + nx * reach / 2, m.y + ny * reach / 2)
+            if fits(*c):
+                run.append(c)
+            elif run:
+                runs.append(run)
+                run = []
+    if run:
+        runs.append(run)
+    if runs:
+        best = max(runs, key=len)
+        return best[len(best) // 2]
+    for lp in free_windows:
+        ring = _dense_ring(lp)
+        c, x, y = _region_room((ring, []), _Edges((ring, [])))
+        if c >= need and fits(x, y):
+            return x, y
+    return None
+
+
+def _level_regions(a, plan, side, cut_windows=()):
+    """The regions the 6 mm end mill clears in one setup, and the 3.175 mm end mill's rest passes after it, shallowest first; each a dict:
+
+      face     the region, a temporary flat face at z = 0
+      rings    its (outer ring, [inner rings]) (cm)
+      depth    how deep the part is empty there, in mm below this setup's face;
+               `through` for an opening through the part
+      top      the depth the copper starts at: that of the deepest region
+               above it that the 6 mm end mill cuts, or None at the stock's top
+      cut6, cut3   how deep the 6 mm and the 3.175 mm end mills cut it here
+               (their flutes' reach, or less for an opening cut from both
+               sides); None where that tool makes no pass in this setup
+      room     the most room the end mill has in it (cm), at `open` (x, y)
+      entry    where the end mill comes in from beside the part, or None: a helix
+      fit      whether the 6 mm end mill cuts it
+      whole    whether the 6 mm end mill reaches all its walls (_cut_whole)
+      floors   the pocket floors at its depth (tempIds); windows: the indices in
+               a['windows'] of the openings through the part
+
+    At each depth the part has a pocket floor at, the regions are the pieces of the area the part leaves empty from its face down to there, inside its outline.
+    A piece that a deeper level has unchanged is left to that level, so that it is cut once, as deep as it goes.
+    Where the space beside the part is empty (_free_reach), each piece reaches that far past the part's edge.
+    The openings through the part are the last level; in the bottom setup, those the top setup has cut through (`cut_windows`, indices) count as space beside the part.
+    The disks of round holes are left out."""
+    body = a['body']
+    bb = body.boundingBox
+    top = side == 'top'
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    DIFF = adsk.fusion.BooleanTypes.DifferenceBooleanType
+    faces = [f for f in (a['top_face'], a['bottom_face']) if f is not None]
+    outline = _outline_loop(faces)[0] if faces else None
+    inside = _loop_face(outline) if outline is not None else None
+    if inside is None:
+        return []
+    floors = [f for f in a['floors'] if f['side'] == side and f['role'] == 'pocket']
+    thickness = a['ztop'] - a['zbot']
+    six, small = END_ENDMILLS[1], END_ENDMILLS[0]
+    levels = []  # (depth, through)
+    for d in sorted({round(f['depth'], 4) for f in floors}):
+        if d > POCKET_FLOOR_ALLOWANCE + 1e-6:
+            levels.append((d, False))
+    if a['windows'] and any(_through_cut(t, a, plan, side) for t in (six, small)):
+        levels.append((thickness, True))
+    free = [a['windows'][i]['loop'] for i in cut_windows] if not top else []
+    made = []  # per level: (depth, through, copper, [pieces of empty area])
+    for d, through in levels:
+        lo, hi = ((bb.maxPoint.z - d / 10, bb.maxPoint.z) if top else
+                  (bb.minPoint.z, bb.minPoint.z + d / 10))
+        copper = _sections(body, lo, hi)
+        empty = tb.copy(inside)
+        ok = copper is None or tb.booleanOperation(empty, copper, DIFF)
+        for lp in free if not through else []:
+            w = _loop_face(lp)
+            ok = ok and w is not None and tb.booleanOperation(empty, w, DIFF)
+        if not ok:
+            continue
+        made.append((d, through, copper,
+                     [f for f in empty.faces if not _is_hole(f, a['holes'])]))
+    out = []
+    for k, (d, through, copper, pieces) in enumerate(made):
+        # a piece the next level has unchanged is cut there
+        same = lambda f, g: abs(f.area - g.area) < 1e-6 + 1e-6 * f.area and \
+            _face_holds(g, f.pointOnFace)
+        pieces = [f for f in pieces
+                  if not any(same(f, g) for _, _, _, later in made[k + 1:] for g in later)]
+        if not pieces:
+            continue
+        reach = _free_reach(plan, side, d, a) / 10
+        regions = [(f, [f]) for f in pieces]
+        if reach > 0:
+            grown = _grow_pieces(pieces, inside, outline, copper, reach)
+            if grown is not None:
+                regions = grown
+        for face, members in regions:
+            rings = _face_rings(face)
+            edges = _Edges(rings)
+            room, ox, oy = _region_room(rings, edges)
+            entry = _side_way_in(rings, edges, outline, free, reach) if reach > 0 else None
+            held = lambda p: _face_holds(face, p)
+            if through:
+                wins = [i for i, w in enumerate(a['windows'])
+                        if _ring_clearance((rings[0], rings[1], None),
+                                           *_loop_ring(w['loop'])[0]) < 2e-3]
+                fls = []
+                cut6, cut3 = (_through_cut(t, a, plan, side) for t in (six, small))
+            else:
+                wins = []
+                fls = [f['face'].tempId for f in floors
+                       if abs(f['depth'] - d) < 1e-3 and held(f['face'].pointOnFace)]
+                cut6, cut3 = (min(d, _tool_limit(t, plan, side)) for t in (six, small))
+            if not fls and not wins:
+                continue  # over a slope or a hole only: their own passes cut it
+            # the regions above it: those that hold its whole outline
+            edge = rings[0][::max(1, len(rings[0]) // 12)]
+            above = [r for r in out if r['fit'] and r['cut6'] is not None and
+                     r['cut6'] < d - 1e-6 and all(_within(r['rings'], x, y) for x, y in edge)]
+            out.append({
+                'face': face, 'rings': rings, 'depth': d, 'through': through,
+                'top': max((r['cut6'] for r in above), default=None),
+                'cut6': cut6, 'cut3': cut3, 'room': room, 'open': (ox, oy), 'entry': entry,
+                'fit': room >= ROOM_6MM or (entry is not None and room >= D6 / 20 + 0.02),
+                'whole': _cut_whole(face, members, copper, edges, D6 / 20),
+                'floors': fls, 'windows': wins})
+    return out
+
+
+def _within(rings, x, y):
+    """Whether (x, y) lies in a region (its rings) or on its edge."""
+    rg = (rings[0], rings[1], None)
+    return _in_profile(rg, x, y) or _ring_clearance(rg, x, y) < 2e-3
+
+
+def _grow_pieces(pieces, inside, outline, copper, reach):
+    """The pieces of empty area (flat faces), each grown `reach` cm past the part's outline where the space beside the part is empty: the pieces moved out by that much, kept within that distance of the outline, less the copper.
+    Pieces that the space joins come back as one region.
+    Returns [(face, the pieces in it)], or None where Fusion cannot make them."""
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    B = adsk.fusion.BooleanTypes
+    bound = _loop_face(outline, reach)
+    if bound is None:
+        return None
+    area = None
+    for f in pieces:
+        g = _loop_face([lp for lp in f.loops if lp.isOuter][0], reach)
+        if g is None:
+            return None
+        if area is None:
+            area = g
+        elif not tb.booleanOperation(area, g, B.UnionBooleanType):
+            return None
+    if not tb.booleanOperation(area, bound, B.IntersectionBooleanType):
+        return None
+    if copper is not None and not tb.booleanOperation(area, copper, B.DifferenceBooleanType):
+        return None
+    out = []
+    for f in area.faces:
+        members = [p for p in pieces if _face_holds(f, p.pointOnFace)]
+        if members:
+            out.append((f, members))
+    return out if sum(len(m) for _, m in out) == len(pieces) else None
+
+
+def _draw_face(sk, face):
+    """Draw a planar face's loops (lines, arcs, circles; anything else as a fitted spline) in sketch sk, end to end; the curves."""
+    L, A = sk.sketchCurves.sketchLines, sk.sketchCurves.sketchArcs
+    out = []
+    for lp in face.loops:
+        ring = []
+        for ce in lp.coEdges:
+            g = ce.edge.geometry
+            if isinstance(g, adsk.core.Line3D):
+                ring.append(L.addByTwoPoints(g.startPoint, g.endPoint))
+            elif isinstance(g, adsk.core.Arc3D):
+                ev = ce.edge.evaluator
+                _, t0, t1 = ev.getParameterExtents()
+                _, m = ev.getPointAtParameter((t0 + t1) / 2)
+                ring.append(A.addByThreePoints(g.startPoint, m, g.endPoint))
+            elif isinstance(g, adsk.core.Circle3D):
+                ring.append(sk.sketchCurves.sketchCircles.addByCenterRadius(g.center, g.radius))
+            else:
+                ev = ce.edge.evaluator
+                _, t0, t1 = ev.getParameterExtents()
+                pc = adsk.core.ObjectCollection.create()
+                for i in range(17):
+                    pc.add(ev.getPointAtParameter(t0 + (t1 - t0) * i / 16)[1])
+                ring.append(sk.sketchCurves.sketchFittedSplines.add(pc))
+        ends = [p for c in ring if not isinstance(c, adsk.fusion.SketchCircle)
+                for p in (c.startSketchPoint, c.endSketchPoint)]
+        for i, p_ in enumerate(ends):
+            for q_ in ends[i + 1:]:
+                if p_.isValid and q_.isValid and p_ != q_ and \
+                        p_.geometry.distanceTo(q_.geometry) < 1e-5:
+                    p_.merge(q_)
+        out += ring
+    return out
+
+
+def _plan_levels(root, a, plan, warnings):
+    """build's "rough": 6: each setup's level regions (_level_regions), those the 6 mm end mill cuts drawn in sketches of their own, which its passes and the rest passes select whole, with the points they enter at.
+    Returns {'top': regions, 'bottom': regions, 'floors': the tempIds of the pocket floors a 6 mm pass cuts, 'windows': the indices of the openings through the part one cuts}."""
+    out = {'floors': set(), 'windows': set()}
+    cut_through = []
+    full = a['ztop'] - a['zbot'] + THROUGH_BREAK
+    for side in ('top', 'bottom')[:plan['sides']]:
+        regions = _level_regions(a, plan, side, cut_through)
+        for k, r in enumerate(regions):
+            if not r['fit']:
+                continue
+            if r['cut6'] is not None:
+                out['floors'] |= set(r['floors'])
+                out['windows'] |= set(r['windows'])
+                if side == 'top' and r['through'] and r['cut6'] >= full - 1e-6:
+                    cut_through += r['windows']
+                if not r['through'] and r['cut6'] < r['depth'] - 1e-6:
+                    warnings.append("the 6 mm end mill's flute reaches %g mm below the %s face, "
+                                    'short of the pocket floor %g mm deep; the 3.175 mm end mill '
+                                    'cuts what is left, if it reaches' % (
+                                        round(r['cut6'], 2), side, r['depth']))
+            sk = root.sketches.add(root.xYConstructionPlane)
+            sk.name = LAYOUT_SKETCH + ' region %s %d' % (side, k)
+            sk.isVisible = False
+            _draw_face(sk, r['face'])
+            P = lambda xy: sk.sketchPoints.add(adsk.core.Point3D.create(xy[0], xy[1], 0))
+            r.update(sketch=sk, entry_point=P(r['entry']) if r['entry'] else None,
+                     open_point=P(r['open']))
+        out[side] = regions
+    return out
+
+
+def _emptied(levels, side, x, y, depth, r):
+    """Whether the 6 mm end mill's passes in this setup leave a column of radius r (cm) at (x, y) empty down to `depth` mm: an entry there needs no hole."""
+    for reg in levels.get(side, []):
+        if reg['fit'] and reg['cut6'] is not None and reg['cut6'] >= depth - 1e-6:
+            rg = (reg['rings'][0], reg['rings'][1], None)
+            if _in_profile(rg, x, y) and _ring_clearance(rg, x, y) >= r:
+                return True
+    return False
+
+
+def _sel_regions(regions, param='pockets'):
+    """A selection of regions, each the whole of its sketch, with the tool inside: as pockets, so that the copper standing in a region is a hole in it, or as contours.
+    Fusion pockets each region on its own, and one with no entry in it not at all.
+    A whole sketch needs none of a chain's bookkeeping: the tool's side does not hang on which way its first curve was drawn, or on which setup looks at it."""
+    def f(params):
+        v = params.itemByName(param).value
+        sels = v.getCurveSelections()
+        s = sels.createNewSketchSelection()
+        s.inputGeometry = [r['sketch'] for r in regions]
+        s.loopType = adsk.cam.LoopTypes.AllLoops
+        s.sideType = adsk.cam.SideTypes.AlwaysInsideSideType
+        v.applyCurveSelections(sels)
+    return f
+
+
+def _level_ops(side):
+    """The 6 mm end mill's passes on this setup's level regions and the 3.175 mm end mill's rest passes after them, as (_Pending, ...) lists in the order they run.
+    Regions that start and end at the same heights and enter the same way share an operation."""
+    m = side.m
+    # the stock's top once the face is roughed, in mm above the part's face
+    high = side.allow if side.facing else m
+
+    def heights(r, cut):
+        # where the copper starts, in mm above the part's face, and where the pass starts: there, or at the stock's top where it comes down beside the part, in space no earlier pass of this setup has cut
+        copper = high if r['top'] is None else POCKET_FLOOR_ALLOWANCE - r['top']
+        start = m if r['top'] is None and r['entry'] else copper
+        floor = not r['through'] and cut >= r['depth'] - 1e-6
+        return (start + cut, copper + cut), {
+            'topHeight_mode': "'from stock top'", 'topHeight_offset': '%.4fmm' % (start - m),
+            'bottomHeight_mode': "'from stock top'", 'bottomHeight_offset': '%.4fmm' % -(m + cut),
+            # the finishing pass takes the last of a floor
+            'useStockToLeave': 'true', 'simpleStockToLeave': 'false', 'stockToLeave': '0mm',
+            'verticalStockToLeave': '%gmm' % (POCKET_FLOOR_ALLOWANCE if floor else 0.0)}
+
+    def name(r, what):
+        return ('Windows' if r['through'] else 'Pockets %g mm' % round(r['depth'], 3)) + what
+    fit = [r for r in side.levels if r['fit']]
+    groups = {}
+    for r in fit:
+        if r['cut6'] is not None:
+            groups.setdefault((r['top'], r['cut6'], r['through'], r['entry'] is None), []).append(r)
+    six = []
+    for (_, cut, _, helix), regs in groups.items():
+        (span, deep), hs = heights(regs[0], cut)
+        params = dict(_adaptive(span, deep), **hs)
+        select = _sel_regions(regs)
+        if helix:
+            dia = min(0.95 * D6, 2 * (min(r['room'] for r in regs) * 10 - D6 / 2 - 0.1))
+            params.update(rampType="'helix'", helicalRampDiameter='%.3fmm' % max(HELIX_MIN_6MM, dia))
+        else:
+            # down beside the part, at a point with no hole
+            params.update(rampType="'predrill'")
+            select = _both(select, _sel_faces('predrillPositions', [r['entry_point'] for r in regs]))
+        six.append(_Pending(side.setup, 'adaptive2d', (ROUGH_6MM, None), name(regs[0], ' (6 mm)'),
+                            params, select, False))
+    groups = {}
+    for r in fit:
+        # no rest pass where the 6 mm end mill reaches every wall
+        if r['cut3'] is not None and not r['whole']:
+            groups.setdefault((r['top'], r['cut3'], r['through']), []).append(r)
+    rest = []
+    for (_, cut, through), regs in groups.items():
+        (span, deep), hs = heights(regs[0], cut)
+        if through:
+            # between corners it retracts, and so cannot enter at given points: it plunges into each corner from the opening beside it
+            params = dict(POCKET, doMultipleDepths='true', useRestMachining='true',
+                          restMaterialCutterDiameter='%gmm' % REST_THROUGH_6MM,
+                          keepToolDown='false', rampType="'plunge'", **hs)
+            strategy, select = 'pocket2d', _sel_regions(regs)
+        else:
+            # straight down where the 6 mm end mill has emptied the column
+            params = dict(_adaptive(span, deep), optimalLoad='%gmm' % ADAPTIVE_LOAD_3MM,
+                          maximumStepdown='%gmm' % ADAPTIVE_STEPDOWN_3MM,
+                          useRestMachining='true', restMaterialCutterDiameter='%gmm' % REST_6MM,
+                          rampType="'predrill'", **hs)
+            strategy = 'adaptive2d'
+            select = _both(_sel_regions(regs),
+                           _sel_faces('predrillPositions', [r['open_point'] for r in regs]))
+        rest.append(_Pending(side.setup, strategy, (ENDMILL, 'rough'), name(regs[0], ' (rest)'),
+                             params, select, False))
+    return six, rest
+
+
+def _rough_with_6mm(b, ops, side):
+    """build's "rough": 6: the 6 mm end mill's passes on the setup's level regions go in with its outline cut, face and slope clearing, which _Side made, as one block: every tool with a 6 mm shank goes in by hand, so the block runs early and in one piece (_run_order keeps an `early` operation ahead of those after it), the outline cut first, since the regions open onto its slot, then the face, then the regions from the shallowest down.
+    The 3.175 mm end mill's rest passes follow the block."""
+    if b.dry:  # the tools' slots
+        b.op(None, 'adaptive2d', (ROUGH_6MM, None), 'rough (6 mm)', {})
+        if any(r['fit'] and r['cut3'] is not None and not r['whole'] for r in side.levels):
+            b.op(None, 'adaptive2d', (ENDMILL, 'rough'), 'rest', {})
+        return
+    six, rest = _level_ops(side)
+    main = ops['main']
+    manual = [p for p in main if _manual(p.tool_key)]
+    first = [p for p in manual if p.name.startswith('Outline')] + [
+        p for p in manual if p.name == 'Face']
+    block = first + six + [p for p in manual if p not in first]
+    for p in block:
+        p.early = True
+    # where the block goes: at its first operation's place, or, with none of _Side's in it, after the end cut
+    at = min([main.index(p) for p in manual] or
+             [1 + max([i for i, p in enumerate(main) if p.name.startswith('Ends')] or [-1])])
+    ops['main'] = main[:at] + block + rest + [p for p in main[at:] if p not in manual]
+
+
+def _outline_corner_radius(a):
+    """The smallest inside corner (mm) of the part's outline seen along Z (_outline_loop): 0 at a sharp one, None with none."""
+    faces = [f for f in (a['top_face'], a['bottom_face']) if f is not None]
+    if not faces:
+        return 0.0
+    loop = _outline_loop(faces)[0]
+    pcs = _clockwise(_loop_pieces(loop))
+    ring = _loop_ring(loop)
+    r = None
+
+    def heading(pc, at):
+        p0 = _point_on(pc, max(0.0, at - 1e-3))
+        p1 = _point_on(pc, min(pc['len'], at + 1e-3))
+        d = math.hypot(p1.x - p0.x, p1.y - p0.y)
+        return (p1.x - p0.x) / d, (p1.y - p0.y) / d
+    for i, pc in enumerate(pcs):
+        g = pc['edge'].geometry
+        if isinstance(g, (adsk.core.Arc3D, adsk.core.Circle3D)) and                 not _inside(ring, g.center.x, g.center.y):
+            r = mm(g.radius) if r is None else min(r, mm(g.radius))
+        elif not isinstance(g, (adsk.core.Line3D, adsk.core.Arc3D, adsk.core.Circle3D)):
+            return 0.0
+        nx = pcs[(i + 1) % len(pcs)]
+        d0, d1 = heading(pc, pc['len']), heading(nx, 0.0)
+        # clockwise, an inside corner turns left
+        if d0[0] * d1[1] - d0[1] * d1[0] > 0.05:
+            return 0.0
+    return r
+
+
+def _uneven_opening(h, top):
+    """Whether hole h opens on this setup's side in anything but one full circle
+    on one level face: on a pocket's edge or a step, where a drill started
+    after the cuts round it would enter on a step and walk."""
+    f = h['face']
+    rim = _rim(h, top)
+    if len(rim) != 1 or not isinstance(rim[0].geometry, adsk.core.Circle3D):
+        return True
+    other = _other_face(rim[0], f)
+    return other is None or not isinstance(other.geometry, adsk.core.Plane) or \
+        abs(abs(other.geometry.normal.z) - 1) > 1e-6
+
+
+def _rim(h, top):
+    """The edges of hole h's wall at its opening on this setup's side, those
+    reaching the opening's level (mm)."""
+    f = h['face']
+    bbs = [e.boundingBox for e in f.edges]
+    z = max(bb.maxPoint.z for bb in bbs) if top else min(bb.minPoint.z for bb in bbs)
+    return [e for e in f.edges
+            if abs((e.boundingBox.maxPoint.z if top else e.boundingBox.minPoint.z) - z) < 1e-4]
+
+
+def _rim_top(h, top):
+    """The level (mm) of the highest part of hole h's rim on this setup's side."""
+    bbs = [e.boundingBox for e in h['face'].edges]
+    return (max(bb.maxPoint.z for bb in bbs) if top else min(bb.minPoint.z for bb in bbs)) * 10
 
 
 def _delete_previous(cam, design):
@@ -6891,6 +8698,13 @@ def _delete_previous(cam, design):
     for occ in [o for o in root.occurrences if o.component.name.startswith(VISE_PREFIX)
                 or o.component.name in (TABS_COMPONENT, FACES_COMPONENT, PART_COMPONENT)]:
         occ.deleteMe()
+    for bf in [f for f in root.features.baseFeatures if f.name == SNIPPED_STOCK]:
+        bf.deleteMe()  # an earlier build's bottom stock (bottom_stock)
+    for mv in [f for f in root.features.moveFeatures if f.name == TURN_FEATURE]:
+        mv.deleteMe()  # turns the design's body back
+    turn = design.attributes.itemByName(*TURN_ATTR)
+    if turn is not None:
+        turn.deleteMe()
     # what a build in the old recipe mode saved on the design
     attr = design.attributes.itemByName('carvera-cam', 'layout')
     if attr is not None:
@@ -6942,11 +8756,12 @@ def _bottom_work(a):
             [h for h in a['holes'] if h['side'] == 'bottom'])
 
 
-def _strategy(a, stock, sides):
+def _strategy(a, stock, sides, outline_d=ENDMILL_D):
     """How the stock is machined into the part.
 
     outline: the stock is larger than the part in both X and Y, by the outline cut
-      and MIN_FRAME on every side, so the part is cut out of it (window
+      (`outline_d` wide, its end mill) and MIN_FRAME on every side, so the part
+      is cut out of it (window
       machining): an outline cut round the part, which leaves four tabs holding
       it, and a last program that cuts the tabs. Stock of the part's own X and Y
       size needs neither; its outline must then be the rectangle the stock is.
@@ -7000,19 +8815,25 @@ def _strategy(a, stock, sides):
         y_off = stock.get('y_offset', 10)
         spare_y = stock['y'] - size['y']
         mode = stock.get('y_mode', 'back')
-        margins = {'-X': (stock['x'] - size['x']) / 2, '+X': (stock['x'] - size['x']) / 2,
+        spare_x = stock['x'] - size['x']
+        x_off = stock.get('x_offset', 10)
+        x_mode = stock.get('x_mode', 'center')
+        margins = {'-X': x_off if x_mode == 'left' else spare_x - x_off if x_mode == 'right'
+                   else spare_x / 2,
+                   '+X': x_off if x_mode == 'right' else spare_x - x_off if x_mode == 'left'
+                   else spare_x / 2,
                    '+Y': y_off if mode == 'back' else spare_y - y_off if mode == 'front'
                    else spare_y / 2,
                    '-Y': spare_y - y_off if mode == 'back' else y_off if mode == 'front'
                    else spare_y / 2}
-        need = ENDMILL_D + MIN_FRAME
+        need = outline_d + MIN_FRAME
         short = ['%s %.2f mm' % (k, v) for k, v in margins.items() if v < need - 1e-3]
         if short:
             raise RuntimeError(
                 'the stock must reach at least %.2f mm past the part on every side (the %g mm '
                 'outline cut plus a %g mm frame of stock that holds the part through its tabs), '
                 'or be of the part\'s own X and Y size; it reaches %s past it'
-                % (need, ENDMILL_D, MIN_FRAME, ', '.join(short)))
+                % (need, outline_d, MIN_FRAME, ', '.join(short)))
     floors, holes = _bottom_work(a)
     # the design's chamfers on the bottom, which only a bottom setup cuts
     chamfers = [c for c in a.get('chamfers', []) if c['side'] == 'bottom']
@@ -7068,6 +8889,62 @@ def _turned_tab_z(body, top, value, back=False):
     return mm(q.z) if not back else mm(q.asArray()[axis])
 
 
+def _stock_end(body, stock, top, quarter, a):
+    """stock["end"], {"-Y": mm} in the design's axes, for stock held by its sides:
+    the part's end, turned as build turns it, that the stock's end lies `mm`
+    past, as {"x_end": +1 or -1, the turned part's X end, "x_offset": mm}. The
+    WCS origin goes on that end of the stock (see _setup), so that the error in
+    the stock's length falls at its other end, and the end cut side-mills that
+    end when it is narrower than the end mill (see _end_chains)."""
+    (k, v), = stock['end'].items()
+    x_end = _turned_end(body, 'end', k, top, quarter)
+    spare = stock['x'] - a['size'][0]
+    if not -1e-6 <= v <= spare + 1e-6:
+        raise RuntimeError('stock["end"] must be between 0 and %g mm, the stock longer than the '
+                           'part' % round(spare, 3))
+    return {'x_end': x_end, 'x_offset': v}
+
+
+def _turned_end(body, key, k, top, quarter):
+    """The turned part's X end (+1 or -1) that stock[key]'s end k ("-Y" and so
+    on, in the design's axes) names, for stock held by its sides."""
+    if k not in TOPS or k[1] == 'Z':
+        raise RuntimeError('stock["%s"] must name one end, "+X", "-X", "+Y" or "-Y", in the '
+                           "design's axes" % key)
+    vec = adsk.core.Vector3D.create(*[(1 if k[0] == '+' else -1) * (k[1] == c) for c in 'XYZ'])
+    m = _top_matrix(body, top)
+    if quarter:
+        m.transformBy(_quarter_matrix(body, quarter))
+    vec.transformBy(m)
+    if abs(vec.x) < 0.99:
+        raise RuntimeError("stock[\"%s\"] must name one of the part's ends, which the end cut "
+                           'frees, not a side the vise grips' % key)
+    return 1 if vec.x > 0 else -1
+
+
+def _stock_jaws(body, stock, top, quarter):
+    """stock["jaws"], {"-Y": mm} in the design's axes, for stock held by its
+    sides: the jaws' centre lies `mm` from the stock's middle towards that end
+    of the stock, instead of on its middle, so that they grip a part whose
+    sides are straight only off its middle. Returns the shift in mm along the
+    turned part's X. The jaws must stay on the stock."""
+    (k, v), = stock['jaws'].items()
+    spare = (stock['x'] - FX_JAW_WIDTH) / 2
+    if not -1e-6 <= v <= spare + 1e-6:
+        raise RuntimeError('stock["jaws"] must be between 0 and %g mm, so that the %.1f mm jaws '
+                           'stay on the stock' % (round(spare, 3), FX_JAW_WIDTH))
+    return _turned_end(body, 'jaws', k, top, quarter) * v
+
+
+def _quarter_sign(args):
+    """The quarter turn's direction, 1 or -1, from build's "quarter_turn"
+    (90, the default, or -90 degrees about Z, seen from above)."""
+    t = args.get('quarter_turn', 90)
+    if t not in (90, -90):
+        raise RuntimeError('quarter_turn must be 90 or -90 (degrees about Z)')
+    return 1 if t == 90 else -1
+
+
 def _quarter_turn(body, stock, top='+Z'):
     """Must the part be turned a quarter about Z? When the stock fits the part
     along the turned part's X only, the vise must grip that side, and the jaws
@@ -7077,6 +8954,22 @@ def _quarter_turn(body, stock, top='+Z'):
     fx = abs(stock['x'] - sx) <= STOCK_FIT
     fy = abs(stock['y'] - sy) <= STOCK_FIT
     return fx and not fy
+
+
+def _rough(args, a):
+    """The end mill that roughs, '3.175' or '6': build's "rough" where it is given.
+    Else the 6 mm end mill roughs a part thicker than the 3.175 mm end mill's flute is long, and the 3.175 mm one roughs every other part."""
+    if args.get('rough') is None:
+        return '6' if a['ztop'] - a['zbot'] > END_ENDMILLS[0][2] + 1e-6 else '3.175'
+    rough = '%g' % float(args['rough'])
+    if rough not in ('3.175', '6'):
+        raise RuntimeError('"rough" must be 3.175 or 6 (mm)')
+    return rough
+
+
+def _outline_d(args, a):
+    """The width (mm) of the end mill that cuts the outline: the roughing end mill."""
+    return D6 if _rough(args, a) == '6' else ENDMILL_D
 
 
 def build(args):
@@ -7090,15 +8983,32 @@ def build(args):
                  features than the top face, else "+Z"; see _machined_body). The
                  bottom setup machines the opposite face
       stock:     {"x": mm, "y": mm, "z": mm, "y_mode": "back", "y_offset": 10,
+                  "x_mode": "center", "x_offset": 10,
                   "bottom": mm of stock below the part (default: centred with two
-                  sides, 0 with one)}; x, y and z in the design's axes, so that
-                  with "top" along X the stock's x is its thickness, while y_mode,
-                  y_offset and bottom are as the part is machined. Stock of the part's
+                  sides, 0 with one), "origin": the top setup's origin, a corner
+                  of the stock box in the setup's axes (default "top 2")}; x, y and z
+                  in the design's axes, so that with "top" along X the stock's x is
+                  its thickness, while y_mode ("back", "front" or "center"),
+                  x_mode ("left", "right" or "center"), their offsets (mm from
+                  the part to the stock's edge on that side) and bottom are as the
+                  part is machined. Stock of the part's
                   X and Y size, or of its size along one side for a part longer
                   than the jaws are wide, needs no outline cut or tabs (see
                   _strategy); build turns the part a quarter about Z when the
-                  stock fits along the design's X only (see _quarter_turn)
-      sides:     1 or 2 setups (default: 2 when the bottom has features to cut or
+                  stock fits along the design's X only (see _quarter_turn).
+                  For stock held by its sides, "end": {"-Y": mm} (the end in
+                  the design's axes) puts the stock's end that far past the
+                  part's end, instead of centring the part along the stock
+                  (see _stock_end), and "jaws": {"-Y": mm} moves the
+                  jaws' centre that far from the stock's middle towards that
+                  end, for a part whose sides are straight only off its middle
+                  (see _stock_jaws)
+      quarter_turn: when build turns the part a quarter about Z (see
+                _quarter_turn), the way it turns, 90 (default) or -90 degrees
+                seen from above: -90 puts the part's ends the other way round
+                along the stock, as to have its long overhang at the machine's
+                front
+      sides:    1 or 2 setups (default: 2 when the bottom has features to cut or
                  stock to face, else 1)
       taps:      {"1.6": "M2", ...} hole diameter (as analyze prints it) -> thread
       name:      program name prefix (default: document name)
@@ -7108,12 +9018,21 @@ def build(args):
       chamfer:   deburr the machined edges: the outer faces, the pocket floors
                  where walls fall away from them, and the holes under
                  counterbores (default true)
-      tab_width: tab width along the outline in mm (default 5)
+      tab_width: tab width along the outline in mm (default 5; 3 for snip-off
+                 tabs, SNIP_TAB_WIDTH)
+      ball_stepover: the ball end mill's stepover on sloped faces in mm
+                 (default BALL_ENDMILLS': 0.2 mm for the 3.175 mm ball, 0.35 mm for
+                 the 6 mm one); more leaves higher scallops in less time
+      tabs:      the number of holding tabs (default 4, and 8 on a part whose
+                 longer side is TABS_8_FROM, 100 mm, or more)
       tab_z:     the tab band's centre in mm, along the design's axis that "top"
                  names, Z by default (default: the mid-plane,
                  or the nearest height clear of pockets that open to the side)
       fixture:   model the vise and attach the setups to the machine table, for
                  collision checks (default true)
+      rough:     the end mill that roughs, 3.175 or 6 (mm). Default: 6, ahead of
+                 the 3.175 mm one, for a part thicker than the 3.175 mm end
+                 mill's 12 mm flute, else 3.175 (see _rough)
       end_stock: the most copper, in mm, the end cut takes off outside the
                  outline, where that is less than the end mill's width, as in
                  square: the end cut then side-mills it at full depth
@@ -7123,9 +9042,25 @@ def build(args):
         raise RuntimeError('build has no recipe mode any more: it makes every operation itself')
     if 'stock' not in args:
         raise RuntimeError('args["stock"] is required: {"x":..,"y":..,"z":..} in mm')
+    # a thread's pre-drill for this part only, in place of threads.toml's, such
+    # as {"M2": "1.6*9.7mm Drill"}; this module is loaded afresh for every call,
+    # so the change lasts for this build only
+    library = Tools() if args.get('tap_drills') else None
+    for name, drill in (args.get('tap_drills') or {}).items():
+        if name not in THREADS or THREADS[name][1] is None:
+            raise RuntimeError('tap_drills: %r is not a drilled thread (%s)' % (
+                name, ', '.join(n for n, t in THREADS.items() if t[1])))
+        if not library.has(drill):
+            raise RuntimeError('tap_drills: no drill %r in the tool library' % drill)
+        THREADS[name] = (THREADS[name][0], drill) + THREADS[name][2:]
+        THREAD_RECIPES[name] = dict(THREAD_RECIPES[name], drill=drill)
     design = _design()
     # before reading the body: deleting an earlier build's sketches and vises
     # recomputes any feature added after them, which would leave stale faces
+    # an earlier build's turn, which deleting it undoes: CAM then keeps the
+    # body turned until it is reloaded, as after a turn (_reload_cam)
+    turned_back = any(f.name == TURN_FEATURE
+                      for f in design.rootComponent.features.moveFeatures)
     _delete_previous(_cam(create=False), design)
     # with the top chosen, the stock goes into the turned part's axes; without,
     # the part stays upright or is turned over, which keeps every axis
@@ -7138,7 +9073,7 @@ def build(args):
     if not _cam(create=False):
         body0 = _find_body(args)
         stock0 = args['stock']
-        q0 = _quarter_turn(body0, stock0, top_face or '+Z')
+        q0 = _quarter_turn(body0, stock0, top_face or '+Z') and _quarter_sign(args)
         if q0:
             stock0 = dict(stock0, x=stock0['y'], y=stock0['x'])
         a0, top0 = _machined_body(args, design, False, q0)[1:3]
@@ -7156,7 +9091,7 @@ def build(args):
         if stock0['z'] < a0['ztop'] - a0['zbot'] - 1e-3:
             raise RuntimeError('stock is %g mm thick but the part is %g mm'
                                % (stock0['z'], a0['ztop'] - a0['zbot']))
-        _strategy(a0, stock0, args.get('sides'))
+        _strategy(a0, stock0, args.get('sides'), _outline_d(args, a0))
     cam = _cam()
     # a Part design holds one component, but the vise, tabs, face patches and
     # turned-over copy are components of their own; Fusion turns a Part with
@@ -7169,7 +9104,7 @@ def build(args):
     except AttributeError:  # Fusion before design intents
         pass
     if _quarter_turn(_find_body(args), args['stock'], top_face or '+Z'):
-        quarter = True
+        quarter = _quarter_sign(args)
         args = dict(args, stock=dict(args['stock'], x=args['stock']['y'], y=args['stock']['x']))
     else:
         quarter = False
@@ -7183,11 +9118,21 @@ def build(args):
     if stock['z'] < thickness - 1e-3:
         raise RuntimeError('stock is %g mm thick but the part is %g mm' % (stock['z'], thickness))
     log, warnings = [], []
-    strategy = _strategy(a, stock, args.get('sides'))
+    strategy = _strategy(a, stock, args.get('sides'), _outline_d(args, a))
     sides, outline = strategy['sides'], strategy['outline']
     ends = strategy['ends']
     if not outline:  # the stock fits the part across the jaws, so it sits where the part is
         stock = dict(stock, y_mode='back', y_offset=0)
+    if stock.get('end'):
+        if not ends:
+            raise RuntimeError('stock["end"] places stock held by its sides along its length, '
+                               'and this stock is not held by its sides')
+        stock = dict(stock, **_stock_end(body0, stock, top_face, quarter, a))
+    if stock.get('jaws'):
+        if not ends:
+            raise RuntimeError('stock["jaws"] moves the jaws along stock held by its sides, '
+                               'and this stock is not held by its sides')
+        stock = dict(stock, jaw_shift=_stock_jaws(body0, stock, top_face, quarter))
     # stock left below the part; centred by default. Moving the part up or down
     # shifts machining time between the top and bottom setups, and so when the
     # operator has to come back to flip the stock. One side: on the stock's bottom.
@@ -7203,27 +9148,17 @@ def build(args):
     band = min(1.0, 0.4 * thickness)
     overlap = min(0.5, 0.2 * thickness)
     tab_width = args.get('tab_width', 5.0)
+    n_tabs = _tab_count(a, args.get('tabs'))
     if tab_width < ENDMILL_D + 0.5:
         raise RuntimeError('tab_width must exceed the %g mm end mill by 0.5 mm' % ENDMILL_D)
     tab_z, tab_clear, openings = _tab_height(a, band, overlap, args.get('tab_z'),
-                                             _tab_points(a, tab_width / 10) if outline else [],
+                                             _tab_points(a, tab_width / 10, n_tabs)
+                                             if outline else [],
                                              lowest=sides == 1)
     if was_part:
         warnings.append('the design was a Part design, which holds only one component; it is '
                         'now a Hybrid design, so that the vise, tabs and face patches can be '
                         'components. Saving the document keeps the change')
-    if a['partial_windows']:
-        n_ = len(a['partial_windows'])
-        warnings.append('%d opening%s through the part (at x, y = %s mm) %s not open all the '
-                        'way through over %s whole outline: pockets round %s stop at a floor, or '
-                        'something juts into %s. No window cut goes through %s; the pockets on '
-                        'each side cut what they reach, so check with check_cam (rule U1) and '
-                        'the simulation that nothing is left in %s'
-                        % (n_, '' if n_ == 1 else 's',
-                           ', '.join('(%g, %g)' % tuple(q) for q in a['partial_windows']),
-                           'is' if n_ == 1 else 'are', 'its' if n_ == 1 else 'their',
-                           'it' if n_ == 1 else 'them', 'it' if n_ == 1 else 'them',
-                           'it' if n_ == 1 else 'them', 'it' if n_ == 1 else 'them'))
     if a['side_holes']:
         warnings.append('%d hole%s not along Z (%s mm across), such as holes into the '
                         "part's sides, which no tool reaches from the top or the bottom: "
@@ -7232,18 +9167,52 @@ def build(args):
                            ', '.join(sorted({'%g' % h['dia'] for h in a['side_holes']})),
                            'it' if len(a['side_holes']) == 1 else 'them',
                            'it' if len(a['side_holes']) == 1 else 'them'))
-    if a['sloped_faces']:
-        sl = a['sloped_faces']
-        warnings.append('%d sloped face%s (%s mm2 in all, at %s degrees from level), such as '
-                        'chamfers at another angle than 45 degrees or wider than %g mm: the '
-                        'end mills cut only level floors and upright walls, and the chamfering '
-                        'bit only 45-degree chamfers up to that width, so nothing cuts %s and '
-                        'the copper there is left square; chamfer %s by hand, or change the '
-                        'design'
+    ball = '%g' % float(args.get('ball', 3.175))
+    if ball not in BALL_ENDMILLS:
+        raise RuntimeError('"ball" must be one of %s (mm)' % ', '.join(BALL_ENDMILLS))
+    ball_stepover = float(args.get('ball_stepover') or BALL_ENDMILLS[ball][1])
+    if not 0 < ball_stepover <= float(ball) / 2:
+        raise RuntimeError('"ball_stepover" must be more than 0 and at most half the ball '
+                           'end mill (%g mm)' % (float(ball) / 2))
+    finish = bool(args.get('finish', True))
+    if not finish:
+        # no finishing passes (T3): the rough face and pockets leave nothing on
+        # the faces and floors for them, and every height from the face is the
+        # face's own; this module is loaded afresh for every call
+        globals()['FACE_ALLOWANCE'] = globals()['POCKET_FLOOR_ALLOWANCE'] = 0.0
+        warnings.append('no finishing passes: the rough passes cut the faces, floors and walls to '
+                        'size, and T3 is free')
+    rough = _rough(args, a)  # the 3.175 mm end mill only, or 6 as well
+    if rough == '6':
+        why = ('' if args.get('rough') is not None else
+               'the part is %g mm thick, more than the %g mm flute of the 3.175 mm end mill: '
+               % (round(thickness, 3), END_ENDMILLS[0][2]))
+        warnings.append('%sthe 6 mm end mill (%s) roughs the outline, the face, the pockets, '
+                        'the windows and the slopes first, and the 3.175 mm one then roughs '
+                        'only what it left; each setup has a collet change to 6 mm and back%s'
+                        % (why, ROUGH_6MM,
+                           '' if args.get('rough') is not None else
+                           ' (pass "rough": 3.175 to rough with the 3.175 mm end mill alone)'))
+    cut = [f for f in a['sloped_faces'] if f['side'] == 'top' or sides == 2]
+    if cut:
+        r_ball = float(ball) / 2
+        cusp = r_ball - math.sqrt(r_ball ** 2 - (ball_stepover / 2) ** 2)
+        warnings.append('%d sloped face%s (%s mm2 in all, at %s degrees from level): roughed '
+                        'by a 3D adaptive clearing with the %g mm end mill, leaving %g mm, and '
+                        'finished by parallel passes of the %s, %g mm apart, which leave '
+                        'scallops about %g um high ("Slopes (rough)" and "Slopes"); check '
+                        'them in the simulation'
+                        % (len(cut), '' if len(cut) == 1 else 's',
+                           '%g' % round(sum(f['area_mm2'] for f in cut), 1),
+                           ', '.join(sorted({'%g' % f['slope_deg'] for f in cut})),
+                           END_ENDMILLS[1][1] if rough == '6' else ENDMILL_D, SLOPE_ALLOWANCE,
+                           BALL_ENDMILLS[ball][0], ball_stepover, round(cusp * 1000)))
+    sl = [f for f in a['sloped_faces'] if f not in cut]
+    if sl:
+        warnings.append('%d sloped face%s on the bottom (%s mm2 in all), which one setup does '
+                        'not machine: nothing cuts %s; pass "sides": 2 to cut %s'
                         % (len(sl), '' if len(sl) == 1 else 's',
                            '%g' % round(sum(f['area_mm2'] for f in sl), 1),
-                           ', '.join(sorted({'%g' % f['slope_deg'] for f in sl})),
-                           round(CHAMFER_REACH - CHAMFER_TIP_MIN, 2),
                            'it' if len(sl) == 1 else 'them', 'it' if len(sl) == 1 else 'them'))
     under = [c for c in a['chamfers'] if c['side'] == 'bottom']
     if under and sides == 1:
@@ -7251,7 +9220,18 @@ def build(args):
                         'nothing cuts %s; pass "sides": 2'
                         % (len(under), '' if len(under) == 1 else 's',
                            'it' if len(under) == 1 else 'them'))
-    if outline:
+    # snip-off tabs: with the 6 mm end mill and a bottom setup, the top setup
+    # cuts the outline through the stock and leaves tabs in the stock below the
+    # part, which the bottom setup faces off; build's "snip_tabs" (default true)
+    snip = bool(args.get('snip_tabs', True)) and rough == '6' and sides == 2 and outline         and bottom >= 0.3 - 1e-6
+    if snip:
+        warnings.append('after the top program, snip the tabs left in the %g mm of stock under '
+                        'the part (the top setup cuts the outline through the stock last), and '
+                        "clamp the part by its X faces, the vise across the design's X, for the "
+                        'bottom program; give the bottom setup the snipped part as its stock '
+                        "(bottom_stock), and set its origin on the part's corner"
+                        % round(bottom, 3))
+    elif outline:
         warnings.append('before running the _tabs program, hot-glue the part to the stock '
                         'round it, so that the part stays put when the tab cut frees it')
     if outline and not tab_clear:
@@ -7268,17 +9248,35 @@ def build(args):
         'taps': {str(k): v for k, v in (args.get('taps') or {}).items()},
         'face': args.get('face', True),
         'chamfer': args.get('chamfer', True),
+        'ball': ball,
+        'ball_stepover': ball_stepover,
+        'rough': rough,
+        'finish': finish,
         'sides': sides,
         'outline': outline,
+        'snip': snip,
         'ends': ends,
         'end_tool': strategy['end_tool'],
         'tol': stock.get('tol', 0.0),
         'end_stock': args.get('end_stock'),
-        'tab': {'band': band, 'overlap': overlap, 'width': tab_width, 'z': tab_z},
+        # the end the stock is set off (stock "end"): its X side, and the most
+        # copper its end cut side-mills, or None when that is the end mill's
+        # width or more and the end cut slots it as it does the other end
+        'end_ref': (stock['x_end'], stock['x_offset'] + stock.get('tol', 0.0)
+                    if stock['x_offset'] + stock.get('tol', 0.0) < _end_tool(
+                        {'end_tool': strategy['end_tool']})[1] - 1e-6 else None)
+        if stock.get('x_end') else None,
+        # cm: the jaws' centre, the stock's middle unless stock "jaws" moves it
+        'stock_cx': sum(p[0] for p in _stock_box(body, stock)) / 2 + stock.get('jaw_shift', 0) / 10,
+        'tab': {'band': band, 'overlap': overlap, 'width': tab_width, 'z': tab_z,
+                'count': n_tabs},
+        # Fusion's tabs in the snip-off tabs' outline cut (outline_through)
+        'snip_tab_width': args.get('tab_width', SNIP_TAB_WIDTH),
         'layout': None,
     }
     side_names = ('top', 'bottom')[:sides]
     tools = Tools()
+    tools.first_free = 4 if finish else 3
     # the layout first, so that the dry run sees the slots and makes the same
     # choices as the real one
     plan['layout'] = _make_layout(design, a, plan, warnings)
@@ -7291,10 +9289,30 @@ def build(args):
     for side in side_names:
         _side_ops(Builder(cam, tools, [], dry=True), None, a, side, plan, [])
     plan['small_set'] = _small_set(plan.pop('small_needs'))
-    dry = Builder(cam, tools, [], dry=True)
+    per_side = []  # the tools each side uses, in order of use
     for side in side_names:
+        dry = Builder(cam, tools, [], dry=True)
         _side_ops(dry, None, a, side, plan, [])
-    for desc, key in _slot_order(dry.needed):
+        per_side.append([n for n in dry.needed if plan.get('finish', True)
+                         or n != (ENDMILL, 'finish')])
+    wanted = list(dict.fromkeys(n for ns in per_side for n in ns))
+    tools.numbers = _shared_slots(wanted, per_side, tools.first_free)
+    if tools.numbers:
+        # a slot that holds one tool in the top setup and another in the bottom
+        # one: the operator must swap them at the flip, so it is a warning
+        by_slot = {}
+        for (d, k), n in tools.numbers.items():
+            for side, needs in zip(('top', 'bottom'), per_side):
+                if (d, k) in needs:
+                    by_slot.setdefault(n, {})[side] = d
+        swaps = [(n, v) for n, v in sorted(by_slot.items())
+                 if 'top' in v and 'bottom' in v and v['top'] != v['bottom']]
+        if swaps:
+            warnings.append('tool numbers differ between the setups, so swap these tools at the '
+                            'flip: ' + '; '.join('T%d is the %s in the top setup and the %s in the '
+                                                 'bottom setup' % (n, v['top'], v['bottom'])
+                                                 for n, v in swaps))
+    for desc, key in _slot_order(wanted):
         tools.get(desc, key)
     b = Builder(cam, tools, log, outline=_outline_polygon(
         [f for f in (a['top_face'], a['bottom_face']) if f is not None]))
@@ -7314,14 +9332,23 @@ def build(args):
         fixture = _fixture_bodies()
         z0, ztop = box[0][2], a['ztop'] / 10
         vises = [_add_vise(design, VISE_PREFIX + 'top', fixture,
-                           *_vise_matrices(box, z0, box[1][2], False))]
-        if sides == 2:
+                           *_vise_matrices(box, z0, box[1][2], False, plan['stock_cx']))]
+        if sides == 2 and plan.get('snip'):
+            bb = body.boundingBox
+            part_box = ((bb.minPoint.x, bb.minPoint.y, bb.minPoint.z - plan['margin_bottom'] / 10),
+                        (bb.maxPoint.x, bb.maxPoint.y, bb.maxPoint.z))
             vises.append(_add_vise(design, VISE_PREFIX + 'bottom', fixture,
-                                   *_vise_matrices(box, -ztop, -z0, True)))
+                                   *_vise_matrices_x(part_box, -ztop, -part_box[0][2])))
+        elif sides == 2:
+            vises.append(_add_vise(design, VISE_PREFIX + 'bottom', fixture,
+                                   *_vise_matrices(box, -ztop, -z0, True, plan['stock_cx'])))
         for occ, _ in vises:  # out of the way; the setups still carry them as fixtures
             occ.isLightBulbOn = False
         vises += [None]
-    plan['tab_faces'] = _add_tabs(design, plan['layout'], plan['tab']) if outline else {}
+    # snip-off tabs are not modelled: Fusion leaves them below the part, and the
+    # bottom setup's facing takes them off (outline_through)
+    plan['tab_faces'] = (_add_tabs(design, plan['layout'], plan['tab'])
+                         if outline and not plan.get('snip') else {})
     plan['face_patches'] = _add_face_patches(design, plan['layout'], a)
     if args.get('fixture', True):
         conflicts = _vise_conflicts(_planned_cuts(a, plan, box),
@@ -7331,7 +9358,9 @@ def build(args):
                 '; '.join(conflicts) + '. Move the part away from the jaws in larger stock '
                 '(stock "y_offset", or wider stock), or, for a cut through the stock\'s bottom '
                 'over a jaw, leave stock below the part ("sides": 2 and stock "bottom") so the '
-                'cut ends in it')
+                'cut ends in it' + ('. With snip-off tabs the bottom setup grips the part itself by '
+                                    'its X faces: pass "snip_tabs": false to hold it by the stock '
+                                    'round it instead' if plan.get('snip') else ''))
     x_axis = _axis_line(design)
     top = _setup(cam, 'Top ' + SETUP_TAG, body, machine, stock, True, x_axis, vises[0], warnings)
     def made(ops):  # each setup's operations, in the order they run (see _run_order)
@@ -7341,18 +9370,21 @@ def build(args):
     programs = [(name + '_top', top_ops['main'])]
     tab_ops = top_ops['tabs']
     if sides == 2:
-        bottom = _setup(cam, 'Bottom ' + SETUP_TAG, body, machine, stock, False, x_axis,
+        bottom = _setup(cam, 'Bottom ' + SETUP_TAG, body, machine, stock, False,
+                        _axis_line(design, (1, 0, 0)) if plan.get('snip') else x_axis,
                         vises[1], warnings)
         bottom_ops = made(_side_ops(b, bottom, a, 'bottom', plan, warnings))
         programs.append((name + '_bottom', bottom_ops['main']))
         tab_ops = bottom_ops['tabs']
-    if outline:
+    if outline and tab_ops:
         programs.append((name + '_tabs', tab_ops))
     if args.get('create_nc_programs', True):
         for prog, ops in programs:
             _nc_program(cam, prog, ops, post)
     else:
         programs = []
+    if flipped or turned_back:
+        _reload_cam(log)
     unreached = [h for h in a['holes'] if h['side'] == 'none']
     for h in unreached:
         warnings.append('hole %.2f mm at (%g, %g) is closed at both ends; skipped'
@@ -7370,33 +9402,47 @@ def build(args):
     if ends:
         log.insert(0, "the stock fits the part along its sides, which the vise grips: no tabs, "
                       "and the part's ends are cut free first, through the stock")
+        if stock.get('x_end'):
+            (k, v), = stock['end'].items()
+            log.insert(1, "the stock's %s end is %g mm past the part's, and the origin is on "
+                          'that end, so that any error in the stock\'s length falls at its other '
+                          'end; %s' % (k, v, 'the end cut side-mills the %s end' % k
+                                       if plan['end_ref'][1] is not None else
+                                       'the end cut slots both ends'))
     elif not outline:
         log.insert(0, "the stock is the part's size: no outline cut and no tabs")
+    where = ('turned in place by the Move feature "%s", which the next build deletes, '
+             'turning it back' % TURN_FEATURE
+             if any(f.name == TURN_FEATURE for f in design.rootComponent.features.moveFeatures)
+             else 'hidden behind the turned copy in "%s", whose edges are not deburred'
+             % PART_COMPONENT)
     if quarter:
         log.insert(0, "the part is turned a quarter about Z, so that the vise grips the sides "
                       "the stock fits: the design's X runs across the jaws; the design's body "
-                      'is hidden behind the turned copy in "%s"' % PART_COMPONENT)
+                      'is %s' % where)
     if flipped:
         log.insert(0, 'the part is turned over: the design\'s bottom face (%d features) is '
                       'machined first, as the top, and its top face (%d features) last; the '
-                      'design\'s body is hidden behind the turned copy in "%s"'
-                      % (counts['top'], counts['bottom'], PART_COMPONENT))
+                      'design\'s body is %s' % (counts['top'], counts['bottom'], where))
     elif top_face != '+Z':
         log.insert(0, 'the part is turned so that the design\'s %s face is machined first, '
                       'as the top (%d features), and its %s face last (%d features); the '
-                      'design\'s body is hidden behind the turned copy in "%s"'
+                      'design\'s body is %s'
                       % (top_face, counts['top'], {'+': '-', '-': '+'}[top_face[0]] + top_face[1],
-                         counts['bottom'], PART_COMPONENT))
+                         counts['bottom'], where))
     print(json.dumps({
         'top': top_face,
         'turned_over': flipped,
-        'quarter_turned': quarter,
+        'quarter_turned': bool(quarter),
         'strategy': strategy,
         'tools': [{'T': n, 'tool': d, 'preset': p} for n, d, p in tools.order],
         'operations': log,
         'nc_programs': [prog for prog, _ in programs],
-        'tabs': {'z_mm': tab_z, 'band_mm': band, 'width_mm': tab_width,
-                 'count': len(plan['layout']['tabs'])} if outline else None,
+        'tabs': ({'snip': True, 'width_mm': plan['snip_tab_width'],
+                  'height_mm': round(min(SNIP_TAB_HEIGHT, plan['margin_bottom']), 3),
+                  'placed_by': "Fusion, every 8 tool diameters"} if plan.get('snip') else
+                 {'z_mm': tab_z, 'band_mm': band, 'width_mm': tab_width,
+                  'count': len(plan['layout']['tabs'])}) if outline else None,
         'pocket_entries': sum(1 for e in plan['layout']['pocket_entries'].values() if e['drill']),
         'warnings': warnings,
         'seconds': round(time.time() - t0, 1),
@@ -7592,10 +9638,29 @@ def generate(args=None):
     cam = _cam()
     adjusted = []
     ops = adsk.core.ObjectCollection.create()
+    # a toolpath an earlier call started is still being made: asking for it
+    # again starts it over, so that a slow one, such as a 3D adaptive clearing
+    # that takes its stock from the operations before it, never finishes. So
+    # it waits for those, and asks for them again only when none finished
+    # within the budget: Fusion has also left 13 toolpaths "generating" with
+    # nothing running, for 8 min, until they were asked for again
+    def busy():
+        return [o for st in cam.setups if st.name.endswith(SETUP_TAG)
+                for o in st.allOperations if o.isGenerating]
+    before = len(busy())
+    t0 = time.time()
+    while time.time() - t0 < budget and busy():
+        adsk.doEvents()
+        time.sleep(0.2)
+    left = busy()
+    if left and len(left) < before:
+        print(json.dumps({'status': 'running', 'generating': [o.name for o in left]}))
+        return
     for s in cam.setups:
         if s.name.endswith(SETUP_TAG):
             for o in s.allOperations:
-                if not (o.hasToolpath and o.isToolpathValid) and ops.count < args.get('limit', 10**6):
+                if not o.isSuppressed and not (o.hasToolpath and o.isToolpathValid) and \
+                        ops.count < args.get('limit', 10**6):
                     ops.add(o)
     if ops.count:
         fut = cam.generateToolpath(ops)
@@ -7603,14 +9668,36 @@ def generate(args=None):
             print(json.dumps({'status': 'running', 'completed': fut.numberOfCompleted,
                               'of': fut.numberOfOperations}))
             return
+    _fix_mirrored_drills(cam, adjusted)
     _fit_thread_passes(cam, adjusted)
     _fit_predrill(cam, adjusted)
+    _drop_empty_ops(cam, adjusted)
+    # a toolpath that the steps above put out of date, such as a 3D adaptive
+    # clearing that takes its stock from the operations before it ("Slopes
+    # (rough)") after _drop_empty_ops suppressed one of those, is made again
+    stale = adsk.core.ObjectCollection.create()
+    for s in cam.setups:
+        if s.name.endswith(SETUP_TAG):
+            for o in s.allOperations:
+                if not o.isSuppressed and o.hasToolpath and not o.isToolpathValid:
+                    stale.add(o)
+    if stale.count:
+        fut = cam.generateToolpath(stale)
+        if not _wait(fut, budget):
+            print(json.dumps({'status': 'running', 'completed': fut.numberOfCompleted,
+                              'of': fut.numberOfOperations}))
+            return
+    if all(o.isSuppressed or (o.hasToolpath and o.isToolpathValid)
+           for st in cam.setups if st.name.endswith(SETUP_TAG) for o in st.allOperations):
+        _fit_deburrs(cam, adjusted)
     report = []
     pending = []
     for s in cam.setups:
         if not s.name.endswith(SETUP_TAG):
             continue
         for o in s.allOperations:
+            if o.isSuppressed:
+                continue
             if not (o.hasToolpath or o.hasError or o.hasWarning):
                 pending.append(o.name)
                 continue
@@ -7628,13 +9715,431 @@ def generate(args=None):
             report.append(entry)
     total = sum(e.get('machining_time_s', 0) for e in report)
     invalid = [e['op'] for e in report if not e['toolpath']]
-    posted = _post_programs(cam, args.get('folder')) if not pending and not invalid else []
+    # a 6 mm pass _drop_empty_ops suppressed: its region is not roughed
+    invalid += [o.name for s in cam.setups if s.name.endswith(SETUP_TAG) for o in s.allOperations
+                if o.isSuppressed and o.strategy == 'adaptive2d' and
+                _manual((_tool_desc(o), None))]
+    # a setup can lose its model and fixture selections after build made it
+    # (seen once, cause not found): its stock then sits off the machine's table,
+    # and the simulation reports the stock and the tool in the frame throughout
+    lost = [s.name for s in cam.setups if s.name.endswith(SETUP_TAG)
+            and (s.models.count == 0 or (s.fixtureEnabled and s.fixtures.count == 0))]
+    why = '; '.join(w for w in (
+        'operations without a valid toolpath: ' + ', '.join(invalid) if invalid else '',
+        'setups whose model or fixture selection is empty (build again): ' + ', '.join(lost)
+        if lost else '') if w)
+    posted = _post_programs(cam, args.get('folder')) if not pending and not why else []
     print(json.dumps({'status': 'done' if not pending else 'partial', 'adjusted': adjusted,
                       'machining_time_min': round(total / 60, 1), 'pending': pending,
                       'posted': posted,
-                      'not_posted': ('operations without a valid toolpath: ' + ', '.join(invalid))
-                      if invalid else None,
+                      'not_posted': why or None,
                       'operations': report}, indent=1))
+
+
+def status(args=None):
+    """Report how far generation has got, without changing anything: for each
+    operation of this module's setups, whether Fusion is generating it (and how
+    far, Fusion's progress), whether its toolpath is valid, its error and
+    warning, and its machining time once valid. It returns at once, and it
+    works from a read-only script, which Fusion runs even while a command or
+    a toolpath keeps it busy, so poll it about every 10 s while toolpaths
+    generate, rather than calling generate, which waits up to its budget.
+    `idle` is true once nothing is generating: call generate then, to finish
+    (its fix-ups and posting) or to start what is left."""
+    cam = _cam(create=False)
+    if cam is None:
+        print(json.dumps({'idle': True, 'generating': [], 'invalid': [], 'errors': [],
+                          'operations': [], 'note': 'the document has no CAM yet'}))
+        return
+    rows, busy = [], []
+    for s in cam.setups:
+        if not s.name.endswith(SETUP_TAG):
+            continue
+        for o in s.allOperations:
+            if o.isSuppressed:
+                continue
+            row = {'setup': s.name, 'op': o.name, 'generating': o.isGenerating,
+                   'toolpath': o.hasToolpath and o.isToolpathValid}
+            if o.isGenerating:
+                busy.append(o.name)
+                try:
+                    row['progress'] = o.generatingProgress
+                except Exception:
+                    pass
+            for attr in ('error', 'warning'):
+                msg = getattr(o, attr, None)
+                if msg:
+                    row[attr] = msg.strip()[:200]
+            if row['toolpath'] and not o.isGenerating:
+                try:
+                    row['machining_time_min'] = round(
+                        cam.getMachiningTime(o, 1, 1, 1).machiningTime / 60, 1)
+                except Exception:
+                    pass
+            rows.append(row)
+    print(json.dumps({'idle': not busy, 'generating': busy,
+                      'invalid': [r['op'] for r in rows if not r['toolpath'] and not r['generating']],
+                      'errors': [r['op'] for r in rows if r.get('error')],
+                      'operations': rows if (args or {}).get('all') else
+                      [r for r in rows if r['generating'] or r.get('error')]},
+                     indent=1))
+
+
+def _reload_cam(log):
+    """Make CAM take up the body as build turned it over. Until the document
+    is activated again, Fusion 2706.1.17 drilled the hole faces of a body the
+    "carvera-cam turn" Move feature had turned where they were before the turn,
+    mirrored across the part, and a thread mill skipped some of its holes, while
+    the other operations followed the faces (portaPLUTO midplate); switching to
+    another document and back made every operation follow them."""
+    app = _app()
+    doc = app.activeDocument
+    tmp = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
+    doc.activate()
+    tmp.close(False)
+    ws = app.userInterface.workspaces.itemById('CAMEnvironment')
+    if ws is not None and app.userInterface.activeWorkspace.id != ws.id:
+        ws.activate()
+    log.append('switched to a new document and back, so that CAM takes up the turned body')
+
+
+def _fix_mirrored_drills(cam, adjusted):
+    """Drill at sketch points each drill that selects hole faces but does not
+    drill where they are, and list it under `adjusted`. On a body build turned
+    over (the "carvera-cam turn" Move feature), Fusion 2706.1.17 drilled some
+    documents' hole faces where they were before the turn, mirrored across the
+    part, while every other operation, and a drill at points, followed the
+    faces (portaPLUTO midplate); a new drill on the same faces did the same.
+    At points on the holes' tops, a height from the hole bottom becomes one
+    from the hole top, less the hole's depth."""
+    import runpy, tempfile
+    ck = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check_cam.py'))
+    post = None
+    design = adsk.fusion.Design.cast(_app().activeDocument.products.itemByProductType(
+        'DesignProductType'))
+    for s in cam.setups:
+        if not s.name.endswith(SETUP_TAG):
+            continue
+        to_wcs = ck['_world_to_wcs'](s)
+        zax = s.workCoordinateSystem.getAsCoordinateSystem()[3]
+        for o in s.allOperations:
+            if o.isSuppressed or o.strategy != 'drill' or not (o.hasToolpath and o.isToolpathValid):
+                continue
+            p = o.parameters
+            if p.itemByName('holeMode').value.value != 'selection-faces':
+                continue
+            faces = [f for f in p.itemByName('holeFaces').value.value
+                     if adsk.fusion.BRepFace.cast(f)]
+            holes = []
+            for f in faces:
+                # its rims: circles, or arcs where a pocket's wall cuts it
+                ends = [e.geometry for e in f.edges
+                        if isinstance(e.geometry, (adsk.core.Circle3D, adsk.core.Arc3D))]
+                if len(ends) < 2:
+                    break
+                ends.sort(key=lambda c: c.center.asVector().dotProduct(zax))
+                top, bottom = ends[-1].center, ends[0].center
+                holes.append((top, abs(top.vectorTo(bottom).dotProduct(zax)) * 10))
+            if not holes or len(holes) != len(faces):
+                continue
+            if post is None:
+                post = _post(_fetch_community([])['post'])
+            text = ck['_post_setup'](cam, s, [o], post, tempfile.mkdtemp(prefix='carvera-drill-'))
+            cut = [(m[4], m[5]) for _, ms in ck['parse_gcode'](text) for m in ms if m[0] != 0]
+            want = [to_wcs(c.x * 10, c.y * 10, c.z * 10)[:2] for c, _ in holes]
+            if all(any(math.hypot(x - u, y - v) < 0.05 for u, v in cut) for x, y in want):
+                continue
+            depth = max(dp for _, dp in holes)
+            from_bottom = p.itemByName('bottomHeight_mode').value.value == 'from hole bottom'
+            offset = mm(p.itemByName('bottomHeight_offset').value.value)
+            sk = design.rootComponent.sketches.add(design.rootComponent.xYConstructionPlane)
+            sk.name = LAYOUT_SKETCH + ' drill points'
+            sk.isVisible = False
+            pts = [sk.sketchPoints.add(sk.modelToSketchSpace(c)) for c, _ in holes]
+            p.itemByName('holeMode').expression = "'selection-points'"
+            p.itemByName('holePoints').value.value = pts
+            if from_bottom:
+                p.itemByName('bottomHeight_mode').expression = "'from hole top'"
+                p.itemByName('bottomHeight_offset').expression = '%gmm' % round(offset - depth, 4)
+            _wait(cam.generateToolpath(o), 30)
+            adjusted.append('%s / %s: drilled at points on the holes\' tops, since Fusion drilled '
+                            'its hole faces where they were before the part was turned over'
+                            % (s.name, o.name))
+
+
+def _fit_deburrs(cam, adjusted, rounds=3):
+    """Drop from each deburr the edges along which the chamfering bit's body
+    would run into stock the earlier cuts leave (check_cam's DB4), and generate
+    it again; list each change under `adjusted`. Fusion keeps the body off the
+    part's model, but not off copper the cuts leave where no end mill reaches,
+    such as a gap narrower than the smallest end mill beside a wall: on the
+    portaPLUTO midplate the body rubbed the copper in a 0.9 mm gap there
+    (Stock+Shoulder in Fusion's simulation). Such an edge keeps its burr."""
+    import runpy, tempfile
+    ck = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check_cam.py'))
+    post = _post(_fetch_community([])['post'])
+    for _ in range(rounds):
+        changed = []
+        swept = []  # the earlier setups' cuts, in the design's frame (as check_cam's)
+        for s in cam.setups:
+            if not s.name.endswith(SETUP_TAG) or                     s.operationType != adsk.cam.OperationTypes.MillingOperation:
+                continue
+            ops = [o for o in s.allOperations if not o.isSuppressed and o.hasToolpath
+                   and o.isToolpathValid]
+            if not ops:
+                continue
+            text = ck['_post_setup'](cam, s, ops, post, tempfile.mkdtemp(prefix='carvera-deburr-'))
+            names = [ck['_norm'](o.name) for o in ops]
+            by_op, i = {}, 0
+            for name, moves in ck['parse_gcode'](text):
+                if i < len(names) and name == names[i]:
+                    by_op[i] = moves
+                    i += 1
+                elif i and (i - 1) in by_op:
+                    by_op[i - 1] += moves
+            to_wcs, tw = ck['_world_to_wcs'](s), ck['_wcs_to_world'](s)
+            top = ck['_mm'](ck['_v'](s.parameters, 'stockZHigh', 0))
+            box = [ck['_mm'](ck['_v'](s.parameters, n))
+                   for n in ('stockXLow', 'stockXHigh', 'stockYLow', 'stockYHigh')]
+            box = None if None in box else box
+            other = []
+            for ax, ay, az, bx, by, bz, cz, rm in swept:
+                a, b, c = to_wcs(ax, ay, az), to_wcs(bx, by, bz), to_wcs(ax, ay, cz)
+                other.append((a[0], a[1], b[0], b[1], min(a[2], c[2]), max(a[2], c[2]), rm))
+            milled = []
+            redo = []
+            for k, o in enumerate(ops):
+                cuts = [m for m in by_op.get(k, []) if m[0] != 0 and None not in m[1:]]
+                t = ck['_tool'](o)
+                if t['type'] == 'chamfer mill' and o.name.startswith('Deburr') and cuts:
+                    hits = ck['_shoulder_hits'](cuts, dict(t, params=o.parameters), milled,
+                                                top, other, box)
+                    n = _drop_deburr_edges(o, [tw(x, y, zb) for x, y, zb, _ in hits])
+                    if n:
+                        redo.append(o)
+                        changed.append("%s / %s: %d edge%s left out, where the chamfering bit's "
+                                       'body would run into copper the cuts leave, which '
+                                       'keep%s %s burr%s' % (s.name, o.name, n, '' if n == 1 else 's',
+                                                            's' if n == 1 else '',
+                                                            'its' if n == 1 else 'their',
+                                                            '' if n == 1 else 's'))
+                if t['type'] in ck['MILLING'] and cuts:
+                    milled.append((cuts, t['d'] / 2, t['type'] == 'ball end mill'))
+                if t['type'] in ck['MILLING'] and t['type'] != 'chamfer mill':
+                    for m in cuts:
+                        a = tw.coords(m[1], m[2], max(m[3], m[6]))
+                        b = tw.coords(m[4], m[5], max(m[3], m[6]))
+                        c = tw.coords(m[1], m[2], top)
+                        swept.append(tuple(round(v * 10, 4) for v in a + b + (c[2],)) +
+                                     (t['d'] / 2,))
+            if redo:
+                col = adsk.core.ObjectCollection.create()
+                for o in redo:
+                    col.add(o)
+                _wait(cam.generateToolpath(col), 60)
+        if not changed:
+            return
+        adjusted.extend(changed)
+        _drop_empty_ops(cam, adjusted)  # a deburr left with nothing Fusion can follow
+
+
+SNIPPED_STOCK = 'carvera-cam snipped part'
+
+
+def bottom_stock(args):
+    """Snip-off tabs: give the bottom setup the part as the top setup leaves
+    it, cut out of the stock, as its stock.
+
+    Fusion's simulation keeps the stock round the part, which the operator
+    snips away, so the bottom setup cannot take the top setup's stock. Run the
+    top setup's simulation on its own, save its stock (sim_ui.ps1 -Stl), and
+    pass it here: it cuts the stock off at the part's box (sim_check's
+    clip_to_part), imports what is left as a mesh body, hidden, and makes that
+    the bottom setup's stock. Then generate() the bottom setup again, and
+    simulate it on its own, which then starts from the part the top left.
+
+    args: stl (the top setup's saved stock), out (where to write the cut
+    stock, default beside stl), margin (mm, default 0.1)."""
+    import runpy
+    sc = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sim_check.py'))
+    design = _design()
+    root = design.rootComponent
+    body = _find_body({})
+    bb = body.boundingBox
+    out = args.get('out') or os.path.splitext(args['stl'])[0] + '_part.stl'
+    res = sc['clip_to_part']({'stock': args['stl'], 'out': out,
+                              'box': (bb.minPoint.x * 10, bb.minPoint.y * 10,
+                                      bb.maxPoint.x * 10, bb.maxPoint.y * 10),
+                              'margin': args.get('margin', 0.1)})
+    # an earlier run's mesh, and its base feature: deleting the base feature left its mesh, and on the portaPLUTO midplate six runs left six meshes (carvera-cam snipped part, ... (5)), of which only the last was the stock
+    for m in [m for m in root.meshBodies if m.name.startswith(SNIPPED_STOCK)]:
+        m.deleteMe()
+    for f in [f for f in root.features.baseFeatures if f.name.startswith(SNIPPED_STOCK)]:
+        f.deleteMe()
+    bf = root.features.baseFeatures.add()
+    bf.name = SNIPPED_STOCK
+    bf.startEdit()
+    meshes = root.meshBodies.add(out, adsk.fusion.MeshUnits.MillimeterMeshUnit, bf)
+    bf.finishEdit()
+    mesh = meshes.item(0)
+    mesh.name = SNIPPED_STOCK
+    mesh.isLightBulbOn = False
+    cam = _cam()
+    setup = next(st for st in cam.setups if st.name == 'Bottom ' + SETUP_TAG)
+    _set(setup.parameters, 'job_stockMode', "'solid'")
+    setup.parameters.itemByName('job_stockSolid').value.value = [mesh]
+    print(json.dumps(dict(res, setup=setup.name)))
+
+
+def deburr_from_stock(args):
+    """Leave out of the deburrs Fusion's simulation flags the edges beside
+    copper the simulated stock keeps, and generate them again.
+
+    _fit_deburrs goes by check_cam's model of the stock the cuts leave, which
+    does not have all of it: on the portaPLUTO midplate a ledge 0.8 mm wide
+    along a wall, which no end mill reaches, kept copper up to 2.5 mm high,
+    and the deburr beside it rubbed it with the chamfering bit's body
+    (Stock+Shoulder) after _fit_deburrs had found nothing there.
+
+    args: compare, the path of sim_check.py's comparison of the stock all the
+    setups leave with the part (JSON, in the design's frame); operations, a
+    list of [setup name, operation name] of the deburrs whose simulation
+    flags Stock+Shoulder; reach (mm, default 2.5: the bit's 3.175 mm body's
+    radius and 0.9 mm), how near an edge a region of copper left comes for
+    the edge to go; width (mm, default 3), the widest region that counts,
+    which keeps out the scallops of a sloped face. Then run generate() to
+    post the programs again."""
+    rep = json.load(open(args['compare'], encoding='utf-8'))
+    reach = float(args.get('reach', 2.5)) / 10
+    regions = [r for r in rep['left'] if r['width_mm'] <= float(args.get('width', 3))
+               and r['volume_mm3'] >= 0.2]
+    cam = _cam()
+    mm_ = _app().measureManager
+    out = []
+    redo = adsk.core.ObjectCollection.create()
+    for sname, oname in args['operations']:
+        s = cam.setups.itemByName(sname)
+        o = next((q for q in s.allOperations if q.name == oname), None) if s else None
+        if o is None:
+            raise ValueError('no operation %r in %r' % (oname, sname))
+        sels = o.parameters.itemByName('contours').value.getCurveSelections()
+        edges = [e for i in range(sels.count) for e in sels.item(i).inputGeometry]
+        points = []
+        for r in regions:
+            x0, y0, x1, y1 = (v / 10 for v in r['xy_extent_mm'])
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            half = math.hypot(x1 - x0, y1 - y0) / 2
+            best = None
+            for e in edges:
+                q = adsk.core.Point3D.create(cx, cy, e.boundingBox.minPoint.z)
+                d = mm_.measureMinimumDistance(q, e).value
+                if d <= half + reach and (best is None or d < best[0]):
+                    best = (d, q)
+            if best:
+                points.append(best[1])
+        n = _drop_deburr_edges(o, points)
+        # only a toolpath the change put out of date: asked to generate one
+        # that is still valid, Fusion opens a "No operation needs to be
+        # generated" message box, which blocks every later call
+        if n and not (o.hasToolpath and o.isToolpathValid):
+            redo.add(o)
+        out.append({'setup': sname, 'operation': oname, 'edges_left_out': n})
+    if redo.count:
+        _wait(cam.generateToolpath(redo), 60)
+    print(json.dumps(out, indent=1))
+
+
+def _drop_deburr_edges(op, points):
+    """Leave out of a deburr's chains the edge nearest each of `points`
+    (Point3D, cm), splitting a chain where an edge goes; the number left out."""
+    if not points:
+        return 0
+    mm_ = adsk.core.Application.get().measureManager
+    v = op.parameters.itemByName('contours').value
+    sels = v.getCurveSelections()
+    chains = []
+    for i in range(sels.count):
+        c = sels.item(i)
+        if not c.objectType.endswith('ChainSelection'):
+            return 0  # a kind of selection this does not edit
+        geo = []
+        for e in c.inputGeometry:
+            if all(e.tempId != g.tempId for g in geo):
+                geo.append(e)
+        chains.append((geo, c.isOpen, c.isReverted))
+    edges = [e for geo, _, _ in chains for e in geo]
+    drop = set()
+    for p in points:
+        e = min(edges, key=lambda e: mm_.measureMinimumDistance(p, e).value)
+        drop.add(e.tempId)
+    sels.clear()
+    for geo, is_open, rev in chains:
+        if not is_open and any(e.tempId in drop for e in geo):
+            k = next(j for j, e in enumerate(geo) if e.tempId in drop)
+            geo = geo[k:] + geo[:k]  # a closed chain opens where an edge goes
+        run = []
+        for e in geo + [None]:
+            if e is None or e.tempId in drop:
+                if run:
+                    s = sels.createNewChainSelection()
+                    s.inputGeometry = run
+                    s.isOpen = is_open or bool(drop & {g.tempId for g in geo})
+                    s.isReverted = rev
+                run = []
+            else:
+                run.append(e)
+    if sels.count:
+        v.applyCurveSelections(sels)
+    else:
+        op.isSuppressed = True  # every edge left out: nothing for it to deburr
+    return len(drop)
+
+
+def _drop_empty_ops(cam, adjusted):
+    """Suppress each deburr, and each rest pass, Fusion found nothing to cut
+    for, and list it under `adjusted`. A deburr selects whole pocket floors, and on a floor no tool
+    reaches, such as a sliver left where a hole cuts a pocket's corner, Fusion's
+    2D chamfer finds no edge it can follow and makes an empty toolpath; the floor
+    has no burr to take off, and the empty operation would stop every program
+    from being posted."""
+    for s in cam.setups:
+        if not s.name.endswith(SETUP_TAG):
+            continue
+        for o in s.allOperations:
+            if o.isSuppressed:
+                continue
+            warn = (o.warning or '').lower()
+            empty = 'no passes' in warn or 'empty' in warn
+            if o.strategy == 'adaptive2d' and _manual((_tool_desc(o), None)) and empty:
+                o.isSuppressed = True
+                adjusted.append('%s / %s: suppressed, since Fusion found the 6 mm end mill no '
+                                'way into its region: nothing roughs that region, so the '
+                                'programs are not posted' % (s.name, o.name))
+                continue
+            if o.hasToolpath and o.isToolpathValid:
+                continue
+            if o.strategy == 'chamfer2d' and o.name.startswith('Deburr') and \
+                    'Empty toolpath' in (o.warning or ''):
+                o.isSuppressed = True
+                adjusted.append('%s / %s: suppressed, since Fusion found no edge to deburr'
+                                % (s.name, o.name))
+            # a rest pass finds nothing to cut where the tools before it reached every corner, or where what they left is as narrow as its end mill
+            elif o.strategy in ('pocket2d', 'adaptive2d') and \
+                    _expr_true(o, 'useRestMachining') and empty:
+                o.isSuppressed = True
+                adjusted.append('%s / %s: suppressed, since Fusion found nothing for it '
+                                'to cut: the tools before it left nothing, or the end mill '
+                                'does not fit what they left, as in a gap of its own width '
+                                '(the simulated stock shows which)' % (s.name, o.name))
+
+
+def _tool_desc(o):
+    return o.tool.parameters.itemByName('tool_description').value.value
+
+
+def _expr_true(o, name):
+    p = o.parameters.itemByName(name)
+    return p is not None and p.expression.strip().lower() == 'true'
 
 
 def _post_programs(cam, folder=None):

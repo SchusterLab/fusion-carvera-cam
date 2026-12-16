@@ -45,6 +45,10 @@ MAKERA_PICKS = {
     'Makera Thread Mills': ('Carvera M2 Threadmill', 'Carvera M2.5 Threadmill',
                             'Carvera M3 Threadmill', 'Carvera M4 Threadmill'),
     'Makera Other Tools': ('Chamfering Bit - 1/8″ Shank',),
+    # the ball end mills for sloped faces (BALL_ENDMILLS): the 3.175 mm one by
+    # default, the 6 mm one, sold as "Two Flute Ball Nose Bit for Metal - 6mm",
+    # when the user asks for it
+    'Makera Ball Endmills': ('Makera Metal - 3.175*10mm', 'Makera Ball Endmill Metal - 6*18mm'),
 }
 DRILL_TEMPLATE = ('Makera Drill Bits', '3.175*12mm Drill')
 
@@ -60,11 +64,14 @@ def copper_values(tool, makera_copper):
     retract 500 mm/min; thread mills at 10000 rpm and 0.1 mm stepover, with
     the rest of Makera's own Copper preset (feed M2 100, M2.5 150, M3 and
     M4 200 mm/min; stepdown the thread's pitch); the chamfering
-    bit at 6000 rpm and 200 mm/min, 0.1 mm steps.
+    bit at 6000 rpm and 200 mm/min, 0.1 mm steps. Ball end mills, which only
+    finish sloped faces, take the Spiral O end mills' rule for their size: the
+    lab halves Makera's copper speeds for those (Makera: 12000 rpm, 300 mm/min),
+    and Makera gives its metal ball end mills 12000 rpm and 500 mm/min.
     """
     kind = tool['type']
     d = tool['geometry']['DC']
-    if kind == 'flat end mill':
+    if kind in ('flat end mill', 'ball end mill'):
         big = d >= 3.175
         return {'n': 6000, 'v_f': 200, 'v_f_plunge': 50 if d > 3.175 + 1e-6 else 200,
                 'v_f_ramp': 300 if big else 200,

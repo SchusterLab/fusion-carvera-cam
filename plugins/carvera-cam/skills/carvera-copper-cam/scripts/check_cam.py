@@ -533,7 +533,7 @@ def _drilled(moves, t, to_world, top, sn):
             for (x, y), z in deepest.items() if z < top]
 
 
-def _cleared_to(x, y, r, top, milled, other=()):
+def _cleared_to(x, y, r, top, milled, other=(), box=None):
     """How deep earlier milling passes cleared the whole footprint of a tool of
     radius r at (x, y): the WCS z, or `top` where they left some of it uncut.
     The footprint is sampled at its centre and at eight points 0.05 mm inside
@@ -542,7 +542,9 @@ def _cleared_to(x, y, r, top, milled, other=()):
     tool radius) per operation. `other` holds the cuts of earlier setups, each
     as (ax, ay, bx, by, lo, hi, tool radius) in this setup's WCS: the tool swept
     the column from lo to hi along the line from (ax, ay) to (bx, by). A point
-    is also cleared as deep as those columns join the stock this setup cleared."""
+    is also cleared as deep as those columns join the stock this setup cleared.
+    With the stock box (x0, x1, y0, y1), points outside it hold no copper and
+    are left out."""
     rs = max(r - 0.05, 0.0)
     pts = [(x, y)] + [(x + rs * math.cos(a * math.pi / 4), y + rs * math.sin(a * math.pi / 4))
                       for a in range(8)]
@@ -558,7 +560,11 @@ def _cleared_to(x, y, r, top, milled, other=()):
             u = 0.0 if ll < 1e-12 else max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / ll))
             if math.hypot(qx - ax - u * dx, qy - ay - u * dy) <= rm + 1e-3:
                 cols[i].append((lo, hi))
-    for moves, rm in milled:
+    for item in milled:
+        # (moves, tool radius[, ball]): a ball end mill cuts a point off its
+        # axis only as deep as its sphere reaches there, above its tip
+        moves, rm = item[0], item[1]
+        ball = len(item) > 2 and item[2]
         for m in moves:
             ax, ay, bx, by = m[1], m[2], m[4], m[5]
             if min(ax, bx) > x + r + rm or max(ax, bx) < x - r - rm or \
@@ -571,8 +577,10 @@ def _cleared_to(x, y, r, top, milled, other=()):
                 if mz >= depth[i]:
                     continue
                 u = 0.0 if ll < 1e-12 else max(0.0, min(1.0, ((qx - ax) * dx + (qy - ay) * dy) / ll))
-                if math.hypot(qx - ax - u * dx, qy - ay - u * dy) <= rm + 1e-3:
-                    depth[i] = mz
+                dist = math.hypot(qx - ax - u * dx, qy - ay - u * dy)
+                if dist <= rm + 1e-3:
+                    z = mz + rm - math.sqrt(max(rm * rm - dist * dist, 0.0)) if ball else mz
+                    depth[i] = min(depth[i], z)
     for i, cs in enumerate(cols):
         # down through the columns that join what is already cleared
         moved = True
@@ -582,6 +590,11 @@ def _cleared_to(x, y, r, top, milled, other=()):
                 if hi >= depth[i] - 0.01 and lo < depth[i]:
                     depth[i] = lo
                     moved = True
+    if box:
+        depth = [d for d, (qx, qy) in zip(depth, pts)
+                 if box[0] - 0.01 < qx < box[1] + 0.01 and box[2] - 0.01 < qy < box[3] + 0.01]
+        if not depth:
+            return -math.inf
     return max(depth)
 
 
@@ -628,7 +641,11 @@ def _check_plunges(rep, rule, severity, sn, o, moves, t, holes, milled, to_world
             where = '' if hs == sn else ' (drilled in %s)' % hs
             zpt = pt[0] if pt else None
             cone = pt[1] if len(pt) > 1 else None  # the point's length
-            if e + r > hd / 2 + 0.02:
+            # an end mill wider than the 3.175 mm drill, the 6 mm one, enters
+            # down a hole at least half its width, centred on it, as TH4 asks of
+            # every end mill at a hole's cone; the others down a hole as wide
+            need_r = r / 2 if t['d'] > 3.175 + 0.01 else r
+            if e + need_r > hd / 2 + 0.02:
                 why = ('the %.3g mm hole there%s is too narrow for it, or off its centre by '
                        '%.3f mm' % (hd, where, e))
                 continue
@@ -859,6 +876,77 @@ def _chamfer_cone(t):
     if taper > 2 * math.pi + 1e-6:  # degrees
         taper = math.radians(taper)
     return tip_d / 2, math.tan(taper), t['d'] / 2
+
+
+def _shoulder_hits(cuts, t, milled, top, other, box=None):
+    """Where a chamfering bit's body above its cone, 3.175 mm across, runs into
+    stock the earlier operations of the setup have left: [(x, y, body's bottom
+    z, z the stock is cut down to)] in the setup's WCS, mm, along the cuts every
+    0.5 mm. The body's footprint, a little inside its edge, is to be cleared
+    below the body's bottom (_cleared_to). Where the footprint reaches past the
+    stock box (x0, x1, y0, y1), as beside a side the part shares with the stock,
+    that part of it meets no copper."""
+    tip_r, k_, rad = _chamfer_cone(t)
+    lift = (rad - tip_r) / k_  # from the tip up to where the cone meets the body
+    # the earlier cuts by cells of `cell` mm, so that each point looks only at
+    # those near it: a setup has tens of thousands of moves
+    cell = 2.0
+    grid = {}
+    for g, (moves, rm, *_) in enumerate(milled):
+        for m in moves:
+            for i in range(int(math.floor((min(m[1], m[4]) - rm) / cell)),
+                           int(math.floor((max(m[1], m[4]) + rm) / cell)) + 1):
+                for j in range(int(math.floor((min(m[2], m[5]) - rm) / cell)),
+                               int(math.floor((max(m[2], m[5]) + rm) / cell)) + 1):
+                    grid.setdefault((i, j), {}).setdefault(g, []).append(m)
+    ogrid = {}
+    for q in other:
+        ax, ay, bx, by, lo, hi, rm = q
+        for i in range(int(math.floor((min(ax, bx) - rm) / cell)),
+                       int(math.floor((max(ax, bx) + rm) / cell)) + 1):
+            for j in range(int(math.floor((min(ay, by) - rm) / cell)),
+                           int(math.floor((max(ay, by) + rm) / cell)) + 1):
+                ogrid.setdefault((i, j), []).append(q)
+    hits = []
+    for m in cuts:
+        n = max(1, int(math.hypot(m[4] - m[1], m[5] - m[2]) / 0.5))
+        for i in range(n + 1):
+            u = i / n
+            x, y, z = (m[1] + u * (m[4] - m[1]), m[2] + u * (m[5] - m[2]),
+                       m[3] + u * (m[6] - m[3]))
+            zb = z + lift
+            r = rad - SHOULDER_CLEAR
+            if box and (x + r <= box[0] + 0.01 or x - r >= box[1] - 0.01 or
+                        y + r <= box[2] + 0.01 or y - r >= box[3] - 0.01):
+                continue
+            near, onear = {}, {}
+            for ci in range(int(math.floor((x - rad) / cell)), int(math.floor((x + rad) / cell)) + 1):
+                for cj in range(int(math.floor((y - rad) / cell)),
+                                int(math.floor((y + rad) / cell)) + 1):
+                    for g, ms in grid.get((ci, cj), {}).items():
+                        near.setdefault(g, {}).update((id(q), q) for q in ms)
+                    onear.update((id(q), q) for q in ogrid.get((ci, cj), ()))
+            subset = [(list(v.values()),) + tuple(milled[g][1:]) for g, v in near.items()]
+            cleared = _cleared_to(x, y, rad - SHOULDER_CLEAR, top, subset, list(onear.values()),
+                                  box)
+            if cleared > zb + UNCUT_TOL:
+                hits.append((x, y, zb, cleared))
+    return hits
+
+
+def _check_shoulder(rep, sn, o, cuts, t, milled, top, other, to_world, box=None):
+    """DB4: a chamfering bit's body must not run into stock the earlier
+    operations of the setup have left, such as copper in a gap no end mill
+    reaches, which the part's model does not show (DB3 tests the body against
+    the part). Fusion's simulation flags it as Stock+Shoulder."""
+    hits = _shoulder_hits(cuts, t, milled, top, other, box)
+    if hits:
+        x, y, zb, cleared = hits[0]
+        w = [round(v * 10, 3) for v in to_world.coords(x, y, zb)]
+        rep.add('DB4', 'error', sn, o.name, "the chamfering bit's body, from Z%.3f up, runs into "
+                'stock cut only down to Z%.3f at X%.3f Y%.3f (X%.3f Y%.3f Z%.3f in the design '
+                'frame), and at %d more points' % (zb, cleared, x, y, w[0], w[1], w[2],
+                                                   len(hits) - 1), at=w)
 
 
 def _seg_dist(px, py, m):
@@ -1106,6 +1194,8 @@ def _check_gcode(rep, cam, s, ops, tools, sections, deadline, holes=None, swept=
         _check_rapids(rep, sn, o, moves, t, milled, top, box, other, deadline, points)
         if t['type'] == 'chamfer mill':
             chamfers.append((o, dict(t, params=o.parameters), cuts))
+            _check_shoulder(rep, sn, o, cuts, dict(t, params=o.parameters), milled_before, top,
+                            other, to_world, box)
         if t['type'] == 'drill':
             holes += _drilled(moves, t, to_world, top, sn)
             points += _drill_points(moves, t)
@@ -1115,12 +1205,12 @@ def _check_gcode(rep, cam, s, ops, tools, sections, deadline, holes=None, swept=
             if o.strategy != 'thread':
                 _check_cones(rep, sn, o, cuts, s, points, milled, top, t['d'])
             if t['type'] in MILLING:
-                milled.append((cuts, t['d'] / 2))
+                milled.append((cuts, t['d'] / 2, t['type'] == 'ball end mill'))
         elif t['type'] in MILLING:
             if o.strategy in ('pocket2d', 'contour2d') and t['type'] != 'chamfer mill':
                 _check_plunges(rep, 'E4', 'warning', sn, o, moves, t, holes, milled, to_world, top,
                                other=other, box=box)
-            milled.append((cuts, t['d'] / 2))
+            milled.append((cuts, t['d'] / 2, t['type'] == 'ball end mill'))
         if surf is not None and t['d']:
             _add_cuts(surf, s, o, t, cuts, to_world, top, o.operationId in tab_ids)
         if t['type'] in MILLING and t['type'] != 'chamfer mill':
@@ -1258,7 +1348,7 @@ def _add_cuts(surf, setup, o, t, cuts, to_world, top, in_tabs):
     as (ax, ay, az, bx, by, bz, cz, tool radius, operation index): the tool's
     tip ran from a to b, and its body rises from there towards cz, the stock top.
     A drill's tip is raised to where its point reaches full width."""
-    kind = 'drill' if t['type'] == 'drill' else 'thread' if o.strategy == 'thread' else         'chamfer' if t['type'] == 'chamfer mill' else 'mill'
+    kind = 'drill' if t['type'] == 'drill' else 'thread' if o.strategy == 'thread' else         'chamfer' if t['type'] == 'chamfer mill' else 'ball' if t['type'] == 'ball end mill' else 'mill'
     lift = 0.0
     if kind == 'drill' and t['tip_angle']:
         lift = t['d'] / 2 / math.tan(math.radians(t['tip_angle']) / 2)
@@ -1394,6 +1484,15 @@ def _probe(px, py, pz, cands, ops):
             # the chamfering bit's body: it covers nothing, but may not touch
             if r - d > GOUGE_TOL and h > -SHOULDER_CLEAR:
                 gouges.append((min(r - d, h + SHOULDER_CLEAR), k))
+            continue
+        if kind == 'ball' and h < r:
+            # below the ball's centre the tool is the ball: the point is inside
+            # it when nearer its centre, r above the tip, than r
+            dist = math.hypot(d, r - h)
+            if dist <= r + UNCUT_TOL:
+                covered = True
+                if r - dist > GOUGE_TOL:
+                    gouges.append((r - dist, k))
             continue
         if h >= -UNCUT_TOL:
             covered = True

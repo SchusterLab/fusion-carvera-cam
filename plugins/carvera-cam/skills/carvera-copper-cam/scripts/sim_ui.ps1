@@ -49,6 +49,10 @@ $Scope = [System.Windows.Automation.TreeScope]
 function Cond($prop, $value) { New-Object System.Windows.Automation.PropertyCondition($prop, $value) }
 function Fusion { $p = Get-Process Fusion360 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; if (-not $p) { throw 'Fusion is not running' }; $p }
 function TopWindows { [CcWin]::Top((Fusion).Id) }
+# Fusion's main window: its largest top-level window. The process's MainWindowHandle
+# can be another of them: during a simulation it was once a 200 x 16 px toolbar, in
+# which no canvas was found.
+function MainWindow { TopWindows | Sort-Object { ($_.R.R - $_.R.L) * ($_.R.B - $_.R.T) } | Select-Object -Last 1 }
 function Lparam([int]$x, [int]$y) { [IntPtr](($y -shl 16) -bor $x) }
 function Key([IntPtr]$h, [int]$vk) {
   [CcWin]::PostMessage($h, 0x0100, [IntPtr]$vk, [IntPtr]1) | Out-Null; Start-Sleep -Milliseconds 80
@@ -137,7 +141,7 @@ if ($Stl -and (Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object 
   $Stl = ''
 }
 if ($Stl) { try {
-  $main = (Fusion).MainWindowHandle
+  $main = (MainWindow).H
   # The canvas: the largest child of the main window below the toolbar.
   $canvas = [CcWin]::Kids($main) | Where-Object { $_.R.T -gt 100 } | Sort-Object { ($_.R.R - $_.R.L) * ($_.R.B - $_.R.T) } | Select-Object -Last 1
   function Menu {
